@@ -22,6 +22,8 @@ internal sealed class EtwCalibrationResult
     internal double Share;
     internal string ProviderUsed;
     internal int ErrorCode;
+    internal long FirstEventFileTimeUtc;
+    internal long LastEventFileTimeUtc;
 }
 
 internal static class DxgiEtwCalibrator
@@ -79,6 +81,7 @@ internal static class DxgiEtwCalibrator
     {
         [FieldOffset(0x08)] internal uint ThreadId;
         [FieldOffset(0x0C)] internal uint ProcessId;
+        [FieldOffset(0x10)] internal long TimeStamp;
         [FieldOffset(0x18)] internal Guid ProviderId;
         [FieldOffset(0x28)] internal ushort EventId;
     }
@@ -199,7 +202,7 @@ internal static class DxgiEtwCalibrator
         var props = new EventTraceProperties
         {
             WnodeBufferSize = (uint)totalSize,
-            WnodeClientContext = 1,
+            WnodeClientContext = 2,
             WnodeFlags = WnodeFlagTracedGuid,
             BufferSize = 64,
             MinimumBuffers = 4,
@@ -240,6 +243,10 @@ internal static class DxgiEtwCalibrator
 
         var dxgiCounts = new Dictionary<int, int>();
         var dxgkCounts = new Dictionary<int, int>();
+        var dxgiFirstUtc = new Dictionary<int, long>();
+        var dxgiLastUtc = new Dictionary<int, long>();
+        var dxgkFirstUtc = new Dictionary<int, long>();
+        var dxgkLastUtc = new Dictionary<int, long>();
         int dxgiTotal = 0;
         int dxgkTotal = 0;
         var state = new CaptureState();
@@ -257,6 +264,8 @@ internal static class DxgiEtwCalibrator
             int tid = unchecked((int)header->ThreadId);
             if (tid == 0) return;
 
+            long ts = header->TimeStamp > 0 ? header->TimeStamp : DateTime.UtcNow.ToFileTimeUtc();
+
             if (header->ProviderId == DxgiProvider)
             {
                 ushort id = header->EventId;
@@ -266,6 +275,7 @@ internal static class DxgiEtwCalibrator
                     dxgiCounts.TryGetValue(tid, out cur);
                     cur++;
                     dxgiCounts[tid] = cur;
+                    RecordTimestampRange(dxgiFirstUtc, dxgiLastUtc, tid, ts);
                     dxgiTotal++;
                     if (cur >= 120 && (double)cur / dxgiTotal >= 0.80) state.StopRequested = true;
                 }
@@ -278,6 +288,7 @@ internal static class DxgiEtwCalibrator
                     dxgkCounts.TryGetValue(tid, out cur);
                     cur++;
                     dxgkCounts[tid] = cur;
+                    RecordTimestampRange(dxgkFirstUtc, dxgkLastUtc, tid, ts);
                     dxgkTotal++;
                     if (dxgiTotal == 0 && cur >= 120 && (double)cur / dxgkTotal >= 0.80) state.StopRequested = true;
                 }
@@ -382,6 +393,26 @@ internal static class DxgiEtwCalibrator
         if (cancel.IsCancellationRequested)
             return new EtwCalibrationResult { Status = EtwStatus.Cancelled };
 
-        return SelectDominantPresentThread(dxgiCounts, dxgkCounts, 30, 0.70);
+        EtwCalibrationResult result = SelectDominantPresentThread(dxgiCounts, dxgkCounts, 30, 0.70);
+        if (result.ThreadId != 0)
+        {
+            Dictionary<int, long> firstMap = string.Equals(result.ProviderUsed, "DxgKrnl", StringComparison.Ordinal) ? dxgkFirstUtc : dxgiFirstUtc;
+            Dictionary<int, long> lastMap = string.Equals(result.ProviderUsed, "DxgKrnl", StringComparison.Ordinal) ? dxgkLastUtc : dxgiLastUtc;
+            long firstTs;
+            long lastTs;
+            if (firstMap.TryGetValue(result.ThreadId, out firstTs)) result.FirstEventFileTimeUtc = firstTs;
+            if (lastMap.TryGetValue(result.ThreadId, out lastTs)) result.LastEventFileTimeUtc = lastTs;
+        }
+        return result;
+    }
+
+    private static void RecordTimestampRange(IDictionary<int, long> firstMap, IDictionary<int, long> lastMap, int tid, long ts)
+    {
+        long existingFirst;
+        if (!firstMap.TryGetValue(tid, out existingFirst) || ts < existingFirst)
+            firstMap[tid] = ts;
+        long existingLast;
+        if (!lastMap.TryGetValue(tid, out existingLast) || ts > existingLast)
+            lastMap[tid] = ts;
     }
 }
