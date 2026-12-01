@@ -165,9 +165,9 @@ internal static class BehavioralFrameVerifier
         int denied = 0;
         try
         {
+            if (!ProcessInspector.Read(pid).Running) return false;
             using (var proc = Process.GetProcessById(pid))
             {
-                if (proc.HasExited) return false;
                 foreach (ProcessThread t in proc.Threads)
                 {
                     using (t)

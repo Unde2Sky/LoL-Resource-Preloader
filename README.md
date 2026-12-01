@@ -35,11 +35,11 @@
 
 | 文件名 | 大小 | 运行环境 |
 | :--- | :--- | :--- |
-| `LoL-Preloader.exe` | `1,372,672` Bytes (1.31 MB) | Windows 10 / 11 64 位（自带 .NET Framework 4.x） |
+| `LoL-Preloader.exe` | `1,374,208` Bytes (1.31 MB) | Windows 10 / 11 64 位（自带 .NET Framework 4.x） |
 
 官方 **SHA-256** 校验值：
 ```text
-607CE33BB9FA82BEE2BD52C5B6AC4B23D0E7352D3D86177C1F9C253BB935C13C
+35E699CF8414550C63BA39FFB0D17672001B59F06A9EA7AE83ADAC3CA9F33A38
 ```
 
 PowerShell 快速验算命令：
@@ -48,6 +48,8 @@ Get-FileHash .\LoL-Preloader.exe -Algorithm SHA256
 ```
 
 > **关于 Windows SmartScreen「未知发布者」提示**：个人开源工具未购买商业 EV 代码签名证书，首次运行无签名 `.exe` 时系统弹窗属于正常机制。核对上方 SHA-256 一致后放心放行，或直接拉取仓库双击 `build.bat` 本地自编译。
+
+> **关于「绑定失败 / 拒绝访问」与外服说明**：v1.0.1 已采用最小权限句柄访问并在模块读取受限时自动切换免读内存的 DXGI ETW 实时定位；若运行于搭载 Riot Vanguard 的外服（台/韩/美/欧/日服等），因 Vanguard 内核会彻底拦截线程亲和性修改，右侧绑核不可用，可单独使用左侧资源预读功能。
 
 ---
 

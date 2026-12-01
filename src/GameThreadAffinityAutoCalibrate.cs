@@ -10,8 +10,12 @@ using System.Threading.Tasks;
 
 internal static class GameThreadAffinity
 {
+    private const uint ProcessQueryInformation = 0x0400;
+    private const uint ProcessQueryLimitedInformation = 0x1000;
     private const uint ThreadQueryInformation = 0x0040;
     private const uint ThreadSetInformation = 0x0020;
+    private const uint ThreadSetLimitedInformation = 0x0400;
+    private const uint ThreadQueryLimitedInformation = 0x0800;
     private const int ThreadPriorityNormal = 0;
     private const int ThreadPriorityAboveNormal = 1;
 
@@ -29,6 +33,9 @@ internal static class GameThreadAffinity
 
 #if TEST
     internal static Func<int, int, CancellationToken, EtwCalibrationResult> EtwCaptureOverride;
+    internal static bool SimulateModuleAccessDenied;
+    internal static bool SimulateFullOpenThreadDenied;
+    internal static bool SimulateAllOpenThreadDenied;
 #endif
 
     private static readonly object StateLock = new object();
@@ -36,6 +43,8 @@ internal static class GameThreadAffinity
     private static string activeProcessKey = "";
     private static string appliedKey = "";
     private static int directEtwTid;
+    private static string directEtwReason = "";
+    private static bool moduleReadBlocked;
     private static string mismatchMessage;
     private static int retryCount;
     private static DateTime nextRetryUtc = DateTime.MinValue;
@@ -45,6 +54,13 @@ internal static class GameThreadAffinity
     private static string liveStatus = "";
     private static CancellationTokenSource calibCts;
     private static Task calibTask;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessAffinityMask(IntPtr hProcess, out UIntPtr lpProcessAffinityMask, out UIntPtr lpSystemAffinityMask);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenThread(uint access, bool inherit, uint id);
@@ -141,6 +157,8 @@ internal static class GameThreadAffinity
             calibTask = null;
             appliedKey = "";
             directEtwTid = 0;
+            directEtwReason = "";
+            moduleReadBlocked = false;
             mismatchMessage = null;
             retryCount = 0;
             nextRetryUtc = DateTime.MinValue;
@@ -178,6 +196,7 @@ internal static class GameThreadAffinity
 
         string expected = Path.GetFullPath(Path.Combine(gameDirectory, GameResources.Executable));
         var matches = new List<Process>();
+        var matchStarts = new List<DateTime>();
         bool sawAccessDenied = false;
         try
         {
@@ -187,7 +206,10 @@ internal static class GameThreadAffinity
                 {
                     var info = ProcessInspector.Read(p.Id);
                     if (info.Running && string.Equals(Path.GetFullPath(info.Path), expected, StringComparison.OrdinalIgnoreCase))
+                    {
                         matches.Add(p);
+                        matchStarts.Add(info.StartedUtc);
+                    }
                     else
                         p.Dispose();
                 }
@@ -215,30 +237,24 @@ internal static class GameThreadAffinity
             if (matches.Count != 1) return "线程绑定未执行：找到多个对局进程。";
 
             Process game = matches[0];
-            DateTime startUtc;
-            try
-            {
-                startUtc = game.StartTime.ToUniversalTime();
-            }
-            catch (Win32Exception ex)
-            {
-                return ex.NativeErrorCode == 5 ? "无法读取游戏进程权限，请尝试以管理员身份运行。" : "线程绑定失败：" + ex.Message;
-            }
+            DateTime startUtc = matchStarts[0];
             if (ModifiedAfterStart(File.GetLastWriteTimeUtc(expected), startUtc))
                 return "游戏程序在进程启动后变化，请重新进入对局。";
 
-            ulong allowed = unchecked((ulong)game.ProcessorAffinity.ToInt64());
+            ulong allowed;
             ulong requested = 1UL << cpu;
-            if ((allowed & requested) == 0)
+            if (TryGetProcessAffinityMask(game.Id, out allowed) && (allowed & requested) == 0)
                 return "线程绑定未执行：CPU " + cpu + " 不在游戏进程允许范围内。";
 
             string version = FileVersionInfo.GetVersionInfo(expected).FileVersion ?? "";
-            string processKey = game.Id + ":" + game.StartTime.Ticks;
+            string processKey = game.Id + ":" + startUtc.Ticks;
 
             CancellationTokenSource staleCts = null;
             bool forceActive;
+            bool currentModuleReadBlocked;
             string currentApplied;
             int currentDirectTid;
+            string currentDirectReason;
             string currentMismatch;
             int currentRetries;
             DateTime currentNextRetry;
@@ -258,8 +274,10 @@ internal static class GameThreadAffinity
                     activeProcessKey = processKey;
                 }
                 forceActive = forceRecalibrateActive;
+                currentModuleReadBlocked = moduleReadBlocked;
                 currentApplied = appliedKey;
                 currentDirectTid = directEtwTid;
+                currentDirectReason = directEtwReason;
                 currentMismatch = mismatchMessage;
                 currentRetries = retryCount;
                 currentNextRetry = nextRetryUtc;
@@ -278,68 +296,84 @@ internal static class GameThreadAffinity
             if (!VerifiedBuildStore.TryGetCachedSha256(expected, out sha256))
             {
                 if (!workerBusy)
-                    StartCalibrationWorker(processKey, game.Id, startUtc, expected, gameDirectory, version, forceActive);
+                    StartCalibrationWorker(processKey, game.Id, startUtc, expected, gameDirectory, version, forceActive || currentModuleReadBlocked);
                 lock (StateLock)
                 {
                     return string.IsNullOrEmpty(liveStatus) ? "正在读取游戏版本指纹…" : liveStatus;
                 }
             }
 
-            if (!forceActive)
+            if (!forceActive && !currentModuleReadBlocked)
             {
                 VerifiedBuildRecord record = new VerifiedBuildStore(StorePath).TryGet(sha256, version, false);
                 if (record != null)
                 {
-                    long modBase = FindModuleBase(game, record.ModuleName);
-                    if (modBase == 0) return "等待游戏模块 " + record.ModuleName + " 加载…";
-
-                    long targetAddress = modBase + record.StartRva;
-                    var candidateIds = new List<int>();
-                    int denied = 0;
-                    foreach (ProcessThread item in game.Threads)
+                    bool modDenied;
+                    long modBase = FindModuleBase(game, record.ModuleName, out modDenied);
+                    if (modDenied)
                     {
-                        using (item)
-                        {
-                            long addr;
-                            bool threadDenied;
-                            if (TryGetThreadStartAddress(game.Id, item.Id, out addr, out threadDenied))
-                            {
-                                if (addr == targetAddress) candidateIds.Add(item.Id);
-                            }
-                            else if (threadDenied)
-                            {
-                                denied++;
-                            }
-                        }
-                    }
-
-                    if (candidateIds.Count == 0)
-                        return denied > 0 ? "未找到目标线程；部分线程无法读取，尝试管理员运行。" : "等待出帧线程出现。";
-                    if (candidateIds.Count != 1)
-                        return "线程绑定未执行：找到多个匹配线程。";
-
-                    int tid = candidateIds[0];
-                    string bindKey = processKey + ":" + cpu + ":" + (boostPriority ? "1" : "0") + ":" + record.Source + ":" + tid;
-                    if (currentApplied != bindKey)
-                    {
-                        if (!BindAndPrioritizeThread(game.Id, tid, targetAddress, cpu, boostPriority))
-                            return "线程状态已变化，等待重新确认。";
                         lock (StateLock)
                         {
-                            if (activeProcessKey == processKey) appliedKey = bindKey;
+                            if (activeProcessKey == processKey) moduleReadBlocked = true;
                         }
+                        currentModuleReadBlocked = true;
                     }
-
-                    if (string.Equals(record.Source, "behavior", StringComparison.OrdinalIgnoreCase) &&
-                        !currentUpgradeAttempted &&
-                        !currentUpgradeInFlight &&
-                        !workerBusy &&
-                        IsElevated())
+                    else
                     {
-                        StartSilentEtwUpgrade(processKey, game.Id, startUtc, gameDirectory, version, sha256);
-                    }
+                        if (modBase == 0) return "等待游戏模块 " + record.ModuleName + " 加载…";
 
-                    return FormatBoundStatus(tid, cpu, record.Source, boostPriority);
+                        long targetAddress = modBase + record.StartRva;
+                        var candidateIds = new List<int>();
+                        int denied = 0;
+                        foreach (ProcessThread item in game.Threads)
+                        {
+                            using (item)
+                            {
+                                long addr;
+                                bool threadDenied;
+                                if (TryGetThreadStartAddress(game.Id, item.Id, out addr, out threadDenied))
+                                {
+                                    if (addr == targetAddress) candidateIds.Add(item.Id);
+                                }
+                                else if (threadDenied)
+                                {
+                                    denied++;
+                                }
+                            }
+                        }
+
+                        if (candidateIds.Count == 0)
+                            return denied > 0 ? "未找到目标线程；部分线程无法读取，尝试管理员运行。" : "等待出帧线程出现。";
+                        if (candidateIds.Count != 1)
+                            return "线程绑定未执行：找到多个匹配线程。";
+
+                        int tid = candidateIds[0];
+                        string bindKey = processKey + ":" + cpu + ":" + (boostPriority ? "1" : "0") + ":" + record.Source + ":" + tid;
+                        if (currentApplied != bindKey)
+                        {
+                            string denyStage;
+                            if (!BindAndPrioritizeThread(game.Id, tid, targetAddress, cpu, boostPriority, out denyStage))
+                            {
+                                if (!string.IsNullOrEmpty(denyStage)) return FormatAccessDeniedStatus(denyStage);
+                                return "线程状态已变化，等待重新确认。";
+                            }
+                            lock (StateLock)
+                            {
+                                if (activeProcessKey == processKey) appliedKey = bindKey;
+                            }
+                        }
+
+                        if (string.Equals(record.Source, "behavior", StringComparison.OrdinalIgnoreCase) &&
+                            !currentUpgradeAttempted &&
+                            !currentUpgradeInFlight &&
+                            !workerBusy &&
+                            IsElevated())
+                        {
+                            StartSilentEtwUpgrade(processKey, game.Id, startUtc, gameDirectory, version, sha256);
+                        }
+
+                        return FormatBoundStatus(tid, cpu, record.Source, boostPriority);
+                    }
                 }
             }
 
@@ -349,13 +383,18 @@ internal static class GameThreadAffinity
                 bool ok = currentApplied == bindKey;
                 if (!ok)
                 {
-                    ok = BindAndPrioritizeThread(game.Id, currentDirectTid, 0, cpu, boostPriority);
+                    string denyStage;
+                    ok = BindAndPrioritizeThread(game.Id, currentDirectTid, 0, cpu, boostPriority, out denyStage);
                     if (ok)
                     {
                         lock (StateLock)
                         {
                             if (activeProcessKey == processKey) appliedKey = bindKey;
                         }
+                    }
+                    else if (!string.IsNullOrEmpty(denyStage))
+                    {
+                        return FormatAccessDeniedStatus(denyStage);
                     }
                     else
                     {
@@ -364,6 +403,7 @@ internal static class GameThreadAffinity
                             if (activeProcessKey == processKey)
                             {
                                 directEtwTid = 0;
+                                directEtwReason = "";
                                 appliedKey = "";
                             }
                         }
@@ -371,8 +411,9 @@ internal static class GameThreadAffinity
                 }
                 if (ok)
                 {
+                    string reason = string.IsNullOrEmpty(currentDirectReason) ? "启动地址非唯一，下局自动重新定位" : currentDirectReason;
                     return "已通过 ETW 实时绑定出帧线程 " + currentDirectTid + " 至 CPU " + cpu +
-                        "（启动地址非唯一，下局自动重新定位" + BoostSuffix(boostPriority) + "）。";
+                        "（" + reason + BoostSuffix(boostPriority) + "）。";
                 }
             }
 
@@ -384,7 +425,7 @@ internal static class GameThreadAffinity
                 if (currentRetries >= MaxRetries)
                     return "自动标定未确认稳定渲染线程，可点击「重新标定」重试。";
                 if (DateTime.UtcNow >= currentNextRetry)
-                    StartCalibrationWorker(processKey, game.Id, startUtc, expected, gameDirectory, version, forceActive);
+                    StartCalibrationWorker(processKey, game.Id, startUtc, expected, gameDirectory, version, forceActive || currentModuleReadBlocked);
             }
 
             lock (StateLock)
@@ -425,6 +466,8 @@ internal static class GameThreadAffinity
     {
         appliedKey = "";
         directEtwTid = 0;
+        directEtwReason = "";
+        moduleReadBlocked = false;
         mismatchMessage = null;
         retryCount = 0;
         nextRetryUtc = DateTime.MinValue;
@@ -441,7 +484,7 @@ internal static class GameThreadAffinity
         string exePath,
         string gameDirectory,
         string version,
-        bool ignoreBuiltInSeeds)
+        bool skipCachedLookup)
     {
         var cts = new CancellationTokenSource();
         string verText = string.IsNullOrEmpty(version) ? "版本未知" : version;
@@ -458,7 +501,7 @@ internal static class GameThreadAffinity
             liveStatus = "正在读取游戏版本指纹…";
             calibTask = Task.Run(delegate
             {
-                RunCalibration(processKey, pid, startUtc, exePath, gameDirectory, version, verText, ignoreBuiltInSeeds, cts.Token);
+                RunCalibration(processKey, pid, startUtc, exePath, gameDirectory, version, verText, skipCachedLookup, cts.Token);
             });
         }
     }
@@ -471,7 +514,7 @@ internal static class GameThreadAffinity
         string gameDirectory,
         string version,
         string verText,
-        bool ignoreBuiltInSeeds,
+        bool skipCachedLookup,
         CancellationToken cancel)
     {
         try
@@ -480,7 +523,7 @@ internal static class GameThreadAffinity
             if (cancel.IsCancellationRequested) return;
 
             var store = new VerifiedBuildStore(StorePath);
-            if (!ignoreBuiltInSeeds)
+            if (!skipCachedLookup)
             {
                 VerifiedBuildRecord existing = store.TryGet(sha256, version, false);
                 if (existing != null)
@@ -539,13 +582,27 @@ internal static class GameThreadAffinity
                             if (activeProcessKey == processKey)
                             {
                                 directEtwTid = etwResult.ThreadId;
+                                directEtwReason = "启动地址非唯一，下局自动重新定位";
                                 forceRecalibrateActive = false;
                                 liveStatus = "";
                             }
                         }
                     }
-                    return;
                 }
+                else
+                {
+                    lock (StateLock)
+                    {
+                        if (activeProcessKey == processKey)
+                        {
+                            directEtwTid = etwResult.ThreadId;
+                            directEtwReason = "受限句柄模式，本局实时定位";
+                            forceRecalibrateActive = false;
+                            liveStatus = "";
+                        }
+                    }
+                }
+                return;
             }
 
             string tier3Reason = etwResult.Status == EtwStatus.AccessDenied
@@ -581,7 +638,9 @@ internal static class GameThreadAffinity
                     {
                         if (activeProcessKey == processKey)
                         {
-                            mismatchMessage = "未找到目标线程；部分线程无法读取，尝试管理员运行。";
+                            mismatchMessage = IsElevated()
+                                ? "绑定失败：被反作弊/系统拦截（线程读取拒绝访问），预读仍可用。"
+                                : "未找到目标线程；部分线程无法读取，尝试管理员运行。";
                             forceRecalibrateActive = false;
                         }
                     }
@@ -645,7 +704,9 @@ internal static class GameThreadAffinity
                 {
                     if (activeProcessKey == processKey)
                     {
-                        mismatchMessage = "未完成三特征复核：无法读取游戏线程时间，请尝试管理员运行。";
+                        mismatchMessage = IsElevated()
+                            ? "绑定失败：被反作弊/系统拦截（线程读取拒绝访问），预读仍可用。"
+                            : "未完成三特征复核：无法读取游戏线程时间，请尝试管理员运行。";
                         forceRecalibrateActive = false;
                     }
                 }
@@ -751,14 +812,32 @@ internal static class GameThreadAffinity
         }
     }
 
+    private static bool TryGetProcessAffinityMask(int pid, out ulong processMask)
+    {
+        processMask = 0;
+        IntPtr h = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+        if (h == IntPtr.Zero) h = OpenProcess(ProcessQueryInformation, false, pid);
+        if (h == IntPtr.Zero) return false;
+        try
+        {
+            UIntPtr procMask;
+            UIntPtr sysMask;
+            if (!GetProcessAffinityMask(h, out procMask, out sysMask)) return false;
+            processMask = procMask.ToUInt64();
+            return true;
+        }
+        finally
+        {
+            CloseHandle(h);
+        }
+    }
+
     private static bool IsTargetProcessAlive(int pid, DateTime expectedStartUtc)
     {
         try
         {
-            using (Process p = Process.GetProcessById(pid))
-            {
-                return !p.HasExited && p.StartTime.ToUniversalTime() == expectedStartUtc;
-            }
+            ProcessInspector.Info info = ProcessInspector.Read(pid);
+            return info.Running && info.StartedUtc == expectedStartUtc;
         }
         catch (ArgumentException) { return false; }
         catch (InvalidOperationException) { return false; }
@@ -777,12 +856,32 @@ internal static class GameThreadAffinity
         catch (Exception) { return false; }
     }
 
-    private static long FindModuleBase(Process game, string moduleName)
+    private static long FindModuleBase(Process game, string moduleName, out bool accessDenied)
     {
+        accessDenied = false;
+#if TEST
+        if (SimulateModuleAccessDenied)
+        {
+            accessDenied = true;
+            return 0;
+        }
+#endif
         if (string.IsNullOrEmpty(moduleName) ||
             string.Equals(moduleName, GameResources.Executable, StringComparison.OrdinalIgnoreCase))
         {
-            return game.MainModule.BaseAddress.ToInt64();
+            try
+            {
+                return game.MainModule.BaseAddress.ToInt64();
+            }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == 5) accessDenied = true;
+                return 0;
+            }
+            catch (InvalidOperationException)
+            {
+                return 0;
+            }
         }
         try
         {
@@ -792,7 +891,10 @@ internal static class GameThreadAffinity
                     return mod.BaseAddress.ToInt64();
             }
         }
-        catch (Win32Exception) { }
+        catch (Win32Exception ex)
+        {
+            if (ex.NativeErrorCode == 5) accessDenied = true;
+        }
         catch (InvalidOperationException) { }
         return 0;
     }
@@ -802,6 +904,9 @@ internal static class GameThreadAffinity
         moduleName = null;
         rva = 0;
         unique = false;
+#if TEST
+        if (SimulateModuleAccessDenied) return false;
+#endif
 
         long targetAddress;
         bool denied;
@@ -949,19 +1054,52 @@ internal static class GameThreadAffinity
         }
     }
 
-    private static bool BindAndPrioritizeThread(int pid, int tid, long expectedStartAddress, int cpu, bool boostPriority)
+    private static bool BindAndPrioritizeThread(int pid, int tid, long expectedStartAddress, int cpu, bool boostPriority, out string denyStage)
     {
-        IntPtr thread = OpenThread(ThreadQueryInformation | ThreadSetInformation, false, (uint)tid);
+        denyStage = null;
+        bool limitedHandle = false;
+        IntPtr thread = IntPtr.Zero;
+        int err = 0;
+
+#if TEST
+        bool skipFull = SimulateFullOpenThreadDenied || SimulateAllOpenThreadDenied;
+#else
+        bool skipFull = false;
+#endif
+        if (!skipFull)
+        {
+            thread = OpenThread(ThreadQueryInformation | ThreadSetInformation, false, (uint)tid);
+            if (thread == IntPtr.Zero) err = Marshal.GetLastWin32Error();
+        }
+        else
+        {
+            err = 5;
+        }
+
+        if (thread == IntPtr.Zero && err == 5)
+        {
+#if TEST
+            bool skipLimited = SimulateAllOpenThreadDenied;
+#else
+            bool skipLimited = false;
+#endif
+            if (!skipLimited)
+            {
+                thread = OpenThread(ThreadQueryLimitedInformation | ThreadSetLimitedInformation, false, (uint)tid);
+                if (thread != IntPtr.Zero) limitedHandle = true;
+                else err = Marshal.GetLastWin32Error();
+            }
+        }
+
         if (thread == IntPtr.Zero)
         {
-            int err = Marshal.GetLastWin32Error();
-            if (err == 5) throw new Win32Exception(err);
+            if (err == 5) denyStage = "OpenThread";
             return false;
         }
         try
         {
             if (GetProcessIdOfThread(thread) != (uint)pid) return false;
-            if (expectedStartAddress != 0)
+            if (expectedStartAddress != 0 && !limitedHandle)
             {
                 IntPtr addr;
                 int length;
@@ -969,7 +1107,15 @@ internal static class GameThreadAffinity
                     return false;
             }
             if (SetThreadAffinityMask(thread, new UIntPtr(1UL << cpu)) == UIntPtr.Zero)
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+            {
+                int affErr = Marshal.GetLastWin32Error();
+                if (affErr == 5)
+                {
+                    denyStage = "SetAffinity";
+                    return false;
+                }
+                throw new Win32Exception(affErr);
+            }
             SetThreadPriority(thread, boostPriority ? ThreadPriorityAboveNormal : ThreadPriorityNormal);
             return true;
         }
@@ -977,6 +1123,13 @@ internal static class GameThreadAffinity
         {
             CloseHandle(thread);
         }
+    }
+
+    private static string FormatAccessDeniedStatus(string stage)
+    {
+        if (!IsElevated())
+            return "绑定失败（" + stage + " 拒绝访问）：请以管理员身份运行。";
+        return "绑定失败：被反作弊/系统拦截（" + stage + " 拒绝访问），预读仍可用。";
     }
 
     private static string BoostSuffix(bool boostPriority)
