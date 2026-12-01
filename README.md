@@ -35,7 +35,7 @@
 
 | 文件名 | 大小 | 运行环境 |
 | :--- | :--- | :--- |
-| `LoL-Resource-Preloader-modern-admin.exe` | `1,372,672` Bytes (1.31 MB) | Windows 10 / 11 64 位（自带 .NET Framework 4.x） |
+| `LoL-Preloader.exe` | `1,372,672` Bytes (1.31 MB) | Windows 10 / 11 64 位（自带 .NET Framework 4.x） |
 
 官方 **SHA-256** 校验值：
 ```text
@@ -44,7 +44,7 @@
 
 PowerShell 快速验算命令：
 ```powershell
-Get-FileHash .\LoL-Resource-Preloader-modern-admin.exe -Algorithm SHA256
+Get-FileHash .\LoL-Preloader.exe -Algorithm SHA256
 ```
 
 > **关于 Windows SmartScreen「未知发布者」提示**：个人开源工具未购买商业 EV 代码签名证书，首次运行无签名 `.exe` 时系统弹窗属于正常机制。核对上方 SHA-256 一致后放心放行，或直接拉取仓库双击 `build.bat` 本地自编译。
@@ -71,7 +71,7 @@ Get-FileHash .\LoL-Resource-Preloader-modern-admin.exe -Algorithm SHA256
 
 1. 下载或克隆本仓库代码；
 2. 双击运行根目录的 `build.bat`（或在命令行执行 `.\build.bat`）；
-3. 脚本将在根目录生成 `LoL-Resource-Preloader.exe`。
+3. 脚本将在根目录生成 `LoL-Preloader.exe`。
 
 ---
 

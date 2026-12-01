@@ -7,13 +7,13 @@ if not exist "%CSC%" (
     exit /b 1
 )
 
-echo Building LoL-Resource-Preloader.exe (x64)...
+echo Building LoL-Preloader.exe (x64)...
 "%CSC%" -nologo -target:winexe -platform:x64 -optimize+ -unsafe ^
   -win32icon:assets\LoL-Preloader.ico ^
   -win32manifest:src\app.manifest ^
   -resource:assets\AppIcon.png,AppIcon.png ^
   -reference:System.dll,System.Core.dll,System.Drawing.dll,System.Windows.Forms.dll ^
-  -out:LoL-Resource-Preloader.exe ^
+  -out:LoL-Preloader.exe ^
   src\*.cs
 
 if errorlevel 1 (
@@ -21,5 +21,5 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [OK] Built LoL-Resource-Preloader.exe successfully.
+echo [OK] Built LoL-Preloader.exe successfully.
 endlocal
