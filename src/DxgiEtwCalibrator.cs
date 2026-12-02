@@ -32,8 +32,11 @@ internal static class DxgiEtwCalibrator
     internal const string SessionName = "LoLResourcePreloader_DxgiCalib";
 
     private static readonly object SessionLock = new object();
+    private static readonly object ActiveSessionLock = new object();
     private static readonly int CurrentProcessId = Process.GetCurrentProcess().Id;
     private static long sessionSequence;
+    private static ulong activeSessionHandle;
+    private static bool activeSessionRunning;
     private static readonly Guid DxgiProvider = new Guid("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9");
 
 #if TEST
@@ -44,6 +47,8 @@ internal static class DxgiEtwCalibrator
     internal static int ConsumerJoinFirstMs = 1500;
     internal static int ConsumerJoinSecondMs = 1000;
     internal static int ConsumerCleanupCount = 0;
+    internal static int ImmediateStopCalls = 0;
+    internal static bool SimulateActiveSessionForStopTest = false;
 #endif
     private static readonly Guid DxgKrnlProvider = new Guid("802EC45A-1E99-4B83-9920-87C98277BA9D");
 
@@ -419,6 +424,11 @@ internal static class DxgiEtwCalibrator
                     if (startStatus != ErrorSuccess)
                         return new EtwCalibrationResult { Status = EtwStatus.Error, ErrorCode = (int)startStatus };
                     sessionStarted = true;
+                    lock (ActiveSessionLock)
+                    {
+                        activeSessionHandle = sessionHandle;
+                        activeSessionRunning = true;
+                    }
 
                     Guid dxgiGuid = DxgiProvider;
                     uint e1 = EnableTraceEx2(sessionHandle, ref dxgiGuid, EventControlCodeEnableProvider, 5, DxgiKeywordEvents, 0, 0, IntPtr.Zero);
@@ -515,9 +525,22 @@ internal static class DxgiEtwCalibrator
 #endif
                 if (sessionStarted)
                 {
-                    ZeroMemory(stopProps, propsSize);
-                    Marshal.WriteInt32(stopProps, 0, propsSize);
-                    ControlTraceW(sessionHandle, null, stopProps, EventTraceControlStop);
+                    bool shouldStop;
+                    lock (ActiveSessionLock)
+                    {
+                        shouldStop = activeSessionRunning && activeSessionHandle == sessionHandle;
+                        if (shouldStop)
+                        {
+                            activeSessionRunning = false;
+                            activeSessionHandle = 0;
+                        }
+                    }
+                    if (shouldStop)
+                    {
+                        ZeroMemory(stopProps, propsSize);
+                        Marshal.WriteInt32(stopProps, 0, propsSize);
+                        ControlTraceW(sessionHandle, null, stopProps, EventTraceControlStop);
+                    }
                 }
                 if (consumerThreadStarted && processThread != null)
                 {
@@ -598,6 +621,43 @@ internal static class DxgiEtwCalibrator
         {
             if (sessionLockTaken) Monitor.Exit(SessionLock);
         }
+    }
+
+    internal static bool StopActiveSessionImmediate()
+    {
+#if TEST
+        if (SimulateActiveSessionForStopTest)
+        {
+            SimulateActiveSessionForStopTest = false;
+            Interlocked.Increment(ref ImmediateStopCalls);
+            return true;
+        }
+#endif
+        ulong h = 0;
+        lock (ActiveSessionLock)
+        {
+            if (activeSessionRunning && activeSessionHandle != 0)
+            {
+                h = activeSessionHandle;
+                activeSessionRunning = false;
+                activeSessionHandle = 0;
+            }
+        }
+        if (h == 0) return false;
+
+        int propsSize;
+        IntPtr stopProps = AllocTracePropertiesBuffer(out propsSize);
+        try
+        {
+            ZeroMemory(stopProps, propsSize);
+            Marshal.WriteInt32(stopProps, 0, propsSize);
+            ControlTraceW(h, null, stopProps, EventTraceControlStop);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(stopProps);
+        }
+        return true;
     }
 
     private static void RecordTimestampRange(IDictionary<int, long> firstMap, IDictionary<int, long> lastMap, int tid, long ts)

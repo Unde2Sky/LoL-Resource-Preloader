@@ -38,6 +38,7 @@ internal static class BehavioralFrameVerifier
     internal static int SimulatePidQueryZeroThreadId = 0;
     internal static int SimulateRound2TopTidReuseFromTid = 0;
     internal static bool SimulatePostLoopEntryExited = false;
+    internal static bool SimulateEmptySnapshotExited = false;
 #endif
 
     private enum SnapshotStatus
@@ -285,19 +286,30 @@ internal static class BehavioralFrameVerifier
                     }
                 }
             }
+#if TEST
+            if (SimulateEmptySnapshotExited)
+            {
+                samplesByTid.Clear();
+                sawAccessDenied = false;
+                sawIncomplete = false;
+                bool dummy = ProcessInspector.Read(int.MaxValue).Running;
+                return dummy ? SnapshotStatus.Incomplete : SnapshotStatus.ProcessExited;
+            }
+#endif
+            if (sawAccessDenied) return SnapshotStatus.AccessDenied;
+            if (sawIncomplete) return SnapshotStatus.Incomplete;
+            if (samplesByTid.Count == 0)
+                return ProcessInspector.Read(pid).Running ? SnapshotStatus.Incomplete : SnapshotStatus.ProcessExited;
+            return SnapshotStatus.Complete;
         }
         catch (ArgumentException) { return SnapshotStatus.ProcessExited; }
         catch (InvalidOperationException) { return SnapshotStatus.ProcessExited; }
         catch (Win32Exception ex)
         {
-            return ex.NativeErrorCode == 5 ? SnapshotStatus.AccessDenied : SnapshotStatus.Incomplete;
+            if (ex.NativeErrorCode == 5) return SnapshotStatus.AccessDenied;
+            if (ex.NativeErrorCode == 87) return SnapshotStatus.ProcessExited;
+            return SnapshotStatus.Incomplete;
         }
-
-        if (sawAccessDenied) return SnapshotStatus.AccessDenied;
-        if (sawIncomplete) return SnapshotStatus.Incomplete;
-        if (samplesByTid.Count == 0)
-            return ProcessInspector.Read(pid).Running ? SnapshotStatus.Incomplete : SnapshotStatus.ProcessExited;
-        return SnapshotStatus.Complete;
     }
 
     private static bool IsSameThreadInstanceAlive(int pid, int tid, long expectedCreationTime)
