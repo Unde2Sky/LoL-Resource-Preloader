@@ -38,10 +38,26 @@ internal static class GameThreadAffinity
         UnknownAlive
     }
 
+    private enum HandleIdentityStatus
+    {
+        AliveMatchPid,
+        ConfirmedExitedOrOtherPid,
+        QueryFailed
+    }
+
+    private enum ThreadIdentityQueryStatus
+    {
+        Alive,
+        ConfirmedExitedOrOtherPid,
+        AccessDenied,
+        QueryFailed
+    }
+
     private sealed class BoundThreadRecord
     {
         internal string Key;
         internal int Pid;
+        internal long ProcessStartTicks;
         internal int Tid;
         internal long CreationTime;
         internal ulong OriginalAffinityMask;
@@ -60,6 +76,7 @@ internal static class GameThreadAffinity
             {
                 Key = Key,
                 Pid = Pid,
+                ProcessStartTicks = ProcessStartTicks,
                 Tid = Tid,
                 CreationTime = CreationTime,
                 OriginalAffinityMask = OriginalAffinityMask,
@@ -96,12 +113,15 @@ internal static class GameThreadAffinity
     internal static bool SimulateModuleAccessDenied = false;
     internal static bool SimulateThreadStartDenied = false;
     internal static int SimulateThreadStartUnknownTid = 0;
+    internal static int SimulatePidQueryZeroTid = 0;
     internal static int SimulateExitedTid = 0;
+    internal static bool SimulateHandleIdentityQueryFailed = false;
     internal static bool SimulateFullOpenThreadDenied = false;
     internal static bool SimulateAllOpenThreadDenied = false;
     internal static bool SimulateBindOpenThreadDenied = false;
     internal static bool SimulateRestoreOpenThreadDenied = false;
     internal static bool SimulateSetPriorityFailed = false;
+    internal static bool SimulateGetPriorityFailed = false;
     internal static bool SimulateTerminatingOnSetAffinity = false;
     internal static int BindOpenAttempts = 0;
     internal static int IdentityOpenAttempts = 0;
@@ -110,16 +130,19 @@ internal static class GameThreadAffinity
 
     // Lock order:
     //   StoreOpLock -> StateLock
-    //   RestoreLock -> StateLock
+    //   ThreadMutationLock -> StateLock
+    // Never nest StoreOpLock and ThreadMutationLock.
     // StateLock is always a leaf lock and never performs I/O or Win32 handle calls.
     private static readonly object StoreOpLock = new object();
-    private static readonly object RestoreLock = new object();
+    private static readonly object ThreadMutationLock = new object();
     private static readonly object StateLock = new object();
     private static readonly int Group0ProcessorLimit = Math.Min(CpuTopology.Detect().Group0ProcessorCount, 64);
 
     private static readonly Dictionary<string, BoundThreadRecord> sessionThreads =
         new Dictionary<string, BoundThreadRecord>(StringComparer.Ordinal);
     private static readonly HashSet<string> invalidatedRecordKeys =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> etwNegatedRvaKeys =
         new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     private static long calibGeneration;
@@ -144,6 +167,8 @@ internal static class GameThreadAffinity
     private static DateTime deniedBindUntilUtc = DateTime.MinValue;
     private static string lastCalibrationDeniedStatus = "";
     private static string mismatchMessage;
+    private static int mismatchEntryTid;
+    private static long mismatchEntryCreationTime;
     private static int retryCount;
     private static DateTime nextRetryUtc = DateTime.MinValue;
     private static bool etwUpgradeAttempted;
@@ -206,6 +231,29 @@ internal static class GameThreadAffinity
         }
     }
 #endif
+
+    internal static bool HasPendingRestores()
+    {
+        lock (StateLock)
+        {
+            foreach (BoundThreadRecord r in sessionThreads.Values)
+            {
+                if (r.NeedsRestore) return true;
+            }
+            return false;
+        }
+    }
+
+    internal static bool PumpPendingRestores()
+    {
+        bool hasDue;
+        lock (StateLock)
+        {
+            hasDue = HasDuePendingRestoresLocked(DateTime.UtcNow);
+        }
+        if (hasDue) FlushPendingRestores(false);
+        return HasPendingRestores();
+    }
 
     internal static long ReadEntryPointRva(string path)
     {
@@ -308,12 +356,15 @@ internal static class GameThreadAffinity
             directEtwLastVerifyUtc = DateTime.MinValue;
             cachedRvaBlockedUntilUtc = DateTime.MinValue;
             invalidatedRecordKeys.Clear();
+            etwNegatedRvaKeys.Clear();
             ignoreBuiltInSeedsForSession = true;
             zeroCandidateRecordKey = "";
             zeroCandidateReadySinceUtc = DateTime.MinValue;
             ClearDeniedBindLocked();
             lastCalibrationDeniedStatus = "";
             mismatchMessage = null;
+            mismatchEntryTid = 0;
+            mismatchEntryCreationTime = 0;
             retryCount = 0;
             nextRetryUtc = DateTime.MinValue;
             etwUpgradeAttempted = false;
@@ -436,6 +487,8 @@ internal static class GameThreadAffinity
             DateTime currentDeniedUntil;
             string currentLastCalibDenied;
             string currentMismatch;
+            int currentMismatchEntryTid;
+            long currentMismatchEntryCreationTime;
             int currentRetries;
             DateTime currentNextRetry;
             bool currentUpgradeAttempted;
@@ -479,6 +532,8 @@ internal static class GameThreadAffinity
                 currentDeniedUntil = deniedBindUntilUtc;
                 currentLastCalibDenied = lastCalibrationDeniedStatus;
                 currentMismatch = mismatchMessage;
+                currentMismatchEntryTid = mismatchEntryTid;
+                currentMismatchEntryCreationTime = mismatchEntryCreationTime;
                 currentRetries = retryCount;
                 currentNextRetry = nextRetryUtc;
                 currentUpgradeAttempted = etwUpgradeAttempted;
@@ -566,40 +621,56 @@ internal static class GameThreadAffinity
                     bool prioFailedNow = currentAppliedPriorityFailed;
                     if (!ok)
                     {
-                        bool hasExistingPrioMod;
-                        int restoreTargetPrio;
-                        GetExistingPriorityBaseline(game.Id, currentDirectTid, currentDirectCreationTime, out hasExistingPrioMod, out restoreTargetPrio);
-
-                        ulong prevMask;
-                        int origPrio;
-                        int appliedPrioOut;
-                        bool prioModifiedThisCall;
-                        bool prioResetDone;
-                        string denyStage;
-                        ok = BindAndPrioritizeThreadCore(
-                            game.Id,
-                            currentDirectTid,
-                            0,
-                            currentDirectCreationTime,
-                            cpu,
-                            boostPriority,
-                            hasExistingPrioMod,
-                            restoreTargetPrio,
-                            out prevMask,
-                            out origPrio,
-                            out appliedPrioOut,
-                            out prioModifiedThisCall,
-                            out prioResetDone,
-                            out prioFailedNow,
-                            out denyStage);
-
-                        if (ok)
+                        string denyStage = null;
+                        bool staleGeneration = false;
+                        lock (ThreadMutationLock)
                         {
-                            CommitBoundThread(processKey, currentGeneration, game.Id, currentDirectTid, currentDirectCreationTime,
-                                cpu, boostPriority, bindKey, prevMask, origPrio, appliedPrioOut, prioModifiedThisCall, prioResetDone, prioFailedNow);
-                            FlushPendingRestores(true);
+                            if (!IsCurrentGeneration(processKey, currentGeneration))
+                            {
+                                staleGeneration = true;
+                            }
+                            else
+                            {
+                                bool hasExistingPrioMod;
+                                int restoreTargetPrio;
+                                GetExistingPriorityBaseline(game.Id, currentDirectTid, currentDirectCreationTime, out hasExistingPrioMod, out restoreTargetPrio);
+
+                                ulong prevMask;
+                                int origPrio;
+                                int appliedPrioOut;
+                                bool prioModifiedThisCall;
+                                bool prioResetDone;
+                                ok = BindAndPrioritizeThreadCore(
+                                    game.Id,
+                                    currentDirectTid,
+                                    0,
+                                    currentDirectCreationTime,
+                                    cpu,
+                                    boostPriority,
+                                    hasExistingPrioMod,
+                                    restoreTargetPrio,
+                                    out prevMask,
+                                    out origPrio,
+                                    out appliedPrioOut,
+                                    out prioModifiedThisCall,
+                                    out prioResetDone,
+                                    out prioFailedNow,
+                                    out denyStage);
+
+                                if (ok)
+                                {
+                                    CommitBoundThread(processKey, currentGeneration, game.Id, startUtc.Ticks, currentDirectTid, currentDirectCreationTime,
+                                        cpu, boostPriority, bindKey, prevMask, origPrio, appliedPrioOut, prioModifiedThisCall, prioResetDone, prioFailedNow);
+                                    FlushPendingRestoresUnlocked(true);
+                                }
+                            }
                         }
-                        else if (!string.IsNullOrEmpty(denyStage))
+
+                        if (staleGeneration)
+                        {
+                            return "正在重新确认出帧线程…";
+                        }
+                        if (!ok && !string.IsNullOrEmpty(denyStage))
                         {
                             string deniedStatus = FormatAccessDeniedStatus(denyStage);
                             lock (StateLock)
@@ -611,7 +682,7 @@ internal static class GameThreadAffinity
                                 currentDirectVerifyInFlight, workerBusy, currentDirectLastVerifyUtc);
                             return deniedStatus;
                         }
-                        else
+                        if (!ok)
                         {
                             lock (StateLock)
                             {
@@ -653,7 +724,7 @@ internal static class GameThreadAffinity
             {
                 VerifiedBuildRecord record = TryLoadBuildRecord(sha256, version, currentIgnoreBuiltIn);
                 string recordKey = BuildRecordKey(record);
-                if (record != null && IsRecordInvalidated(processKey, currentGeneration, recordKey))
+                if (record != null && IsRecordBypassed(processKey, currentGeneration, record))
                 {
                     record = null;
                     skippedInvalidatedCache = true;
@@ -676,10 +747,16 @@ internal static class GameThreadAffinity
                         }
                         currentCachedRvaBlocked = true;
                     }
+                    else if (modBase == 0)
+                    {
+                        if (!HandleMissingCachedTarget(processKey, currentGeneration, game.Id, startUtc, gameDirectory, recordKey))
+                            return "等待游戏模块 " + record.ModuleName + " 加载…";
+                        skippedInvalidatedCache = true;
+                        currentRetries = 0;
+                        currentNextRetry = DateTime.MinValue;
+                    }
                     else
                     {
-                        if (modBase == 0) return "等待游戏模块 " + record.ModuleName + " 加载…";
-
                         long targetAddress = modBase + record.StartRva;
                         var candidateIds = new List<int>();
                         var candidateCreations = new List<long>();
@@ -773,38 +850,7 @@ internal static class GameThreadAffinity
                         }
                         else if (candidateIds.Count == 0)
                         {
-                            bool loopReady = (DateTime.UtcNow - startUtc).TotalMilliseconds >= ReadyFallbackMs ||
-                                BehavioralFrameVerifier.IsGameLoopReady(gameDirectory, startUtc.ToLocalTime());
-                            bool graceExpired = false;
-                            lock (StateLock)
-                            {
-                                if (activeProcessKey == processKey && calibGeneration == currentGeneration)
-                                {
-                                    MarkProcessThreadsForRestoreLocked(game.Id, 0, 0, true);
-                                    appliedKey = "";
-                                    appliedPriorityFailed = false;
-                                    priorityRetryUntilUtc = DateTime.MinValue;
-                                    if (loopReady)
-                                    {
-                                        if (zeroCandidateRecordKey != recordKey || zeroCandidateReadySinceUtc == DateTime.MinValue)
-                                        {
-                                            zeroCandidateRecordKey = recordKey;
-                                            zeroCandidateReadySinceUtc = DateTime.UtcNow;
-                                        }
-                                        if ((DateTime.UtcNow - zeroCandidateReadySinceUtc).TotalMilliseconds >= ZeroCandidateGraceMs)
-                                        {
-                                            invalidatedRecordKeys.Add(recordKey);
-                                            zeroCandidateRecordKey = "";
-                                            zeroCandidateReadySinceUtc = DateTime.MinValue;
-                                            retryCount = 0;
-                                            nextRetryUtc = DateTime.MinValue;
-                                            graceExpired = true;
-                                        }
-                                    }
-                                }
-                            }
-                            FlushPendingRestores(true);
-                            if (!graceExpired)
+                            if (!HandleMissingCachedTarget(processKey, currentGeneration, game.Id, startUtc, gameDirectory, recordKey))
                                 return "等待出帧线程出现。";
                             skippedInvalidatedCache = true;
                             currentRetries = 0;
@@ -853,32 +899,56 @@ internal static class GameThreadAffinity
 
                             if (!alreadyApplied)
                             {
-                                bool hasExistingPrioMod;
-                                int restoreTargetPrio;
-                                GetExistingPriorityBaseline(game.Id, tid, tidCreation, out hasExistingPrioMod, out restoreTargetPrio);
+                                bool boundOk = false;
+                                string denyStage = null;
+                                bool staleGeneration = false;
+                                lock (ThreadMutationLock)
+                                {
+                                    if (!IsCurrentGeneration(processKey, currentGeneration))
+                                    {
+                                        staleGeneration = true;
+                                    }
+                                    else
+                                    {
+                                        bool hasExistingPrioMod;
+                                        int restoreTargetPrio;
+                                        GetExistingPriorityBaseline(game.Id, tid, tidCreation, out hasExistingPrioMod, out restoreTargetPrio);
 
-                                ulong prevMask;
-                                int origPrio;
-                                int appliedPrioOut;
-                                bool prioModifiedThisCall;
-                                bool prioResetDone;
-                                string denyStage;
-                                if (!BindAndPrioritizeThreadCore(
-                                    game.Id,
-                                    tid,
-                                    targetAddress,
-                                    tidCreation,
-                                    cpu,
-                                    boostPriority,
-                                    hasExistingPrioMod,
-                                    restoreTargetPrio,
-                                    out prevMask,
-                                    out origPrio,
-                                    out appliedPrioOut,
-                                    out prioModifiedThisCall,
-                                    out prioResetDone,
-                                    out prioFailedNow,
-                                    out denyStage))
+                                        ulong prevMask;
+                                        int origPrio;
+                                        int appliedPrioOut;
+                                        bool prioModifiedThisCall;
+                                        bool prioResetDone;
+                                        boundOk = BindAndPrioritizeThreadCore(
+                                            game.Id,
+                                            tid,
+                                            targetAddress,
+                                            tidCreation,
+                                            cpu,
+                                            boostPriority,
+                                            hasExistingPrioMod,
+                                            restoreTargetPrio,
+                                            out prevMask,
+                                            out origPrio,
+                                            out appliedPrioOut,
+                                            out prioModifiedThisCall,
+                                            out prioResetDone,
+                                            out prioFailedNow,
+                                            out denyStage);
+
+                                        if (boundOk)
+                                        {
+                                            CommitBoundThread(processKey, currentGeneration, game.Id, startUtc.Ticks, tid, tidCreation,
+                                                cpu, boostPriority, bindKey, prevMask, origPrio, appliedPrioOut, prioModifiedThisCall, prioResetDone, prioFailedNow);
+                                            FlushPendingRestoresUnlocked(true);
+                                        }
+                                    }
+                                }
+
+                                if (staleGeneration)
+                                    return "正在重新确认出帧线程…";
+
+                                if (!boundOk)
                                 {
                                     if (!string.IsNullOrEmpty(denyStage))
                                     {
@@ -892,9 +962,6 @@ internal static class GameThreadAffinity
                                     }
                                     return "线程状态已变化，等待重新确认。";
                                 }
-                                CommitBoundThread(processKey, currentGeneration, game.Id, tid, tidCreation,
-                                    cpu, boostPriority, bindKey, prevMask, origPrio, appliedPrioOut, prioModifiedThisCall, prioResetDone, prioFailedNow);
-                                FlushPendingRestores(true);
                             }
 
                             if (string.Equals(record.Source, "behavior", StringComparison.OrdinalIgnoreCase) &&
@@ -913,7 +980,38 @@ internal static class GameThreadAffinity
             }
 
             if (!string.IsNullOrEmpty(currentMismatch))
-                return currentMismatch;
+            {
+                bool staleMismatch = false;
+                if (currentMismatchEntryTid != 0 && currentMismatchEntryCreationTime > 0)
+                {
+                    long liveMismatchCreation;
+                    ThreadIdentityQueryStatus mismatchStatus = TryQueryThreadIdentityStatus(game.Id, currentMismatchEntryTid, out liveMismatchCreation);
+                    if (mismatchStatus == ThreadIdentityQueryStatus.ConfirmedExitedOrOtherPid ||
+                        (mismatchStatus == ThreadIdentityQueryStatus.Alive && liveMismatchCreation != currentMismatchEntryCreationTime))
+                    {
+                        staleMismatch = true;
+                        lock (StateLock)
+                        {
+                            if (activeProcessKey == processKey &&
+                                calibGeneration == currentGeneration &&
+                                mismatchEntryTid == currentMismatchEntryTid &&
+                                mismatchEntryCreationTime == currentMismatchEntryCreationTime)
+                            {
+                                mismatchMessage = null;
+                                mismatchEntryTid = 0;
+                                mismatchEntryCreationTime = 0;
+                                retryCount = 0;
+                                nextRetryUtc = DateTime.MinValue;
+                            }
+                        }
+                        currentMismatch = null;
+                        currentRetries = 0;
+                        currentNextRetry = DateTime.MinValue;
+                    }
+                }
+                if (!staleMismatch)
+                    return currentMismatch;
+            }
 
             if (!workerBusy)
             {
@@ -941,6 +1039,48 @@ internal static class GameThreadAffinity
         {
             foreach (Process p in matches) p.Dispose();
         }
+    }
+
+    private static bool HandleMissingCachedTarget(
+        string processKey,
+        long currentGeneration,
+        int pid,
+        DateTime startUtc,
+        string gameDirectory,
+        string recordKey)
+    {
+        bool loopReady = (DateTime.UtcNow - startUtc).TotalMilliseconds >= ReadyFallbackMs ||
+            BehavioralFrameVerifier.IsGameLoopReady(gameDirectory, startUtc.ToLocalTime());
+        bool graceExpired = false;
+        lock (StateLock)
+        {
+            if (activeProcessKey == processKey && calibGeneration == currentGeneration)
+            {
+                MarkProcessThreadsForRestoreLocked(pid, 0, 0, true);
+                appliedKey = "";
+                appliedPriorityFailed = false;
+                priorityRetryUntilUtc = DateTime.MinValue;
+                if (loopReady)
+                {
+                    if (zeroCandidateRecordKey != recordKey || zeroCandidateReadySinceUtc == DateTime.MinValue)
+                    {
+                        zeroCandidateRecordKey = recordKey;
+                        zeroCandidateReadySinceUtc = DateTime.UtcNow;
+                    }
+                    if ((DateTime.UtcNow - zeroCandidateReadySinceUtc).TotalMilliseconds >= ZeroCandidateGraceMs)
+                    {
+                        invalidatedRecordKeys.Add(recordKey);
+                        zeroCandidateRecordKey = "";
+                        zeroCandidateReadySinceUtc = DateTime.MinValue;
+                        retryCount = 0;
+                        nextRetryUtc = DateTime.MinValue;
+                        graceExpired = true;
+                    }
+                }
+            }
+        }
+        FlushPendingRestores(true);
+        return graceExpired;
     }
 
     private static void ResetIfActiveSession()
@@ -990,12 +1130,15 @@ internal static class GameThreadAffinity
         directEtwLastVerifyUtc = DateTime.MinValue;
         cachedRvaBlockedUntilUtc = DateTime.MinValue;
         invalidatedRecordKeys.Clear();
+        etwNegatedRvaKeys.Clear();
         ignoreBuiltInSeedsForSession = false;
         zeroCandidateRecordKey = "";
         zeroCandidateReadySinceUtc = DateTime.MinValue;
         ClearDeniedBindLocked();
         lastCalibrationDeniedStatus = "";
         mismatchMessage = null;
+        mismatchEntryTid = 0;
+        mismatchEntryCreationTime = 0;
         retryCount = 0;
         nextRetryUtc = DateTime.MinValue;
         etwUpgradeAttempted = false;
@@ -1019,14 +1162,39 @@ internal static class GameThreadAffinity
                (record.Source ?? "").ToLowerInvariant();
     }
 
-    private static bool IsRecordInvalidated(string processKey, long generation, string recordKey)
+    private static string BuildRvaKey(string sha256, string moduleName, long startRva)
     {
-        if (string.IsNullOrEmpty(recordKey)) return false;
+        return (sha256 ?? "").ToUpperInvariant() + "|" +
+               (moduleName ?? "").ToUpperInvariant() + "|" +
+               startRva.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static string BuildRvaKey(VerifiedBuildRecord record)
+    {
+        if (record == null) return "";
+        return BuildRvaKey(record.Sha256, record.ModuleName, record.StartRva);
+    }
+
+    private static bool IsRecordBypassed(string processKey, long generation, VerifiedBuildRecord record)
+    {
+        if (record == null) return false;
+        string recordKey = BuildRecordKey(record);
+        string rvaKey = BuildRvaKey(record);
+        lock (StateLock)
+        {
+            if (activeProcessKey != processKey || calibGeneration != generation) return false;
+            return invalidatedRecordKeys.Contains(recordKey) || etwNegatedRvaKeys.Contains(rvaKey);
+        }
+    }
+
+    private static bool IsRvaEtwNegated(string processKey, long generation, string rvaKey)
+    {
+        if (string.IsNullOrEmpty(rvaKey)) return false;
         lock (StateLock)
         {
             return activeProcessKey == processKey &&
                    calibGeneration == generation &&
-                   invalidatedRecordKeys.Contains(recordKey);
+                   etwNegatedRvaKeys.Contains(rvaKey);
         }
     }
 
@@ -1038,13 +1206,25 @@ internal static class GameThreadAffinity
         }
     }
 
-    private static bool TrySaveBuildRecordIfCurrent(string processKey, long generation, CancellationToken cancel, VerifiedBuildRecord record)
+    private static bool TrySaveBuildRecordIfCurrent(
+        string processKey,
+        long generation,
+        int pid,
+        DateTime expectedStartUtc,
+        CancellationToken cancel,
+        VerifiedBuildRecord record,
+        string rejectIfEtwNegatedRvaKey)
     {
         lock (StoreOpLock)
         {
+            if (!IsTargetProcessAlive(pid, expectedStartUtc))
+                return false;
             lock (StateLock)
             {
                 if (!IsCurrentGenerationLocked(processKey, generation, cancel))
+                    return false;
+                if (!string.IsNullOrEmpty(rejectIfEtwNegatedRvaKey) &&
+                    etwNegatedRvaKeys.Contains(rejectIfEtwNegatedRvaKey))
                     return false;
             }
             new VerifiedBuildStore(StorePath).Save(record);
@@ -1055,6 +1235,8 @@ internal static class GameThreadAffinity
     private static void TryRemoveNegatedBehaviorRecordIfCurrent(
         string processKey,
         long generation,
+        int pid,
+        DateTime expectedStartUtc,
         CancellationToken cancel,
         VerifiedBuildRecord negatedRecord)
     {
@@ -1069,6 +1251,8 @@ internal static class GameThreadAffinity
         {
             lock (StoreOpLock)
             {
+                if (!IsTargetProcessAlive(pid, expectedStartUtc))
+                    return;
                 lock (StateLock)
                 {
                     if (!IsCurrentGenerationLocked(processKey, generation, cancel))
@@ -1205,6 +1389,7 @@ internal static class GameThreadAffinity
         string processKey,
         long generation,
         int pid,
+        long processStartTicks,
         int tid,
         long creationTime,
         int cpu,
@@ -1221,45 +1406,56 @@ internal static class GameThreadAffinity
         string threadKey = BuildThreadKey(pid, tid, creationTime);
         lock (StateLock)
         {
-            if (activeProcessKey == processKey && calibGeneration == generation)
+            bool currentGen = activeProcessKey == processKey && calibGeneration == generation;
+
+            BoundThreadRecord rec;
+            if (sessionThreads.TryGetValue(threadKey, out rec))
+            {
+                rec.BindEpoch++;
+                rec.ProcessStartTicks = processStartTicks;
+                rec.NeedsRestore = !currentGen;
+                rec.NextRestoreAttemptUtc = DateTime.MinValue;
+                rec.AppliedAffinityMask = appliedMask;
+                rec.AffinityModified = rec.AffinityModified || (prevMask != appliedMask);
+                if (appliedPrioOut != ThreadPriorityErrorReturn)
+                    rec.AppliedPriority = appliedPrioOut;
+                if (!boostPriority && prioResetDone)
+                {
+                    rec.PriorityModified = false;
+                    rec.OriginalPriority = ThreadPriorityErrorReturn;
+                }
+                else if (prioModifiedThisCall)
+                {
+                    if (!rec.PriorityModified && origPrio != ThreadPriorityErrorReturn)
+                        rec.OriginalPriority = origPrio;
+                    rec.PriorityModified = true;
+                }
+            }
+            else
+            {
+                rec = new BoundThreadRecord
+                {
+                    Key = threadKey,
+                    Pid = pid,
+                    ProcessStartTicks = processStartTicks,
+                    Tid = tid,
+                    CreationTime = creationTime,
+                    OriginalAffinityMask = prevMask,
+                    OriginalPriority = prioModifiedThisCall ? origPrio : ThreadPriorityErrorReturn,
+                    AppliedAffinityMask = appliedMask,
+                    AppliedPriority = appliedPrioOut,
+                    AffinityModified = prevMask != appliedMask,
+                    PriorityModified = prioModifiedThisCall,
+                    NeedsRestore = !currentGen,
+                    NextRestoreAttemptUtc = DateTime.MinValue,
+                    BindEpoch = 1
+                };
+                sessionThreads[threadKey] = rec;
+            }
+
+            if (currentGen)
             {
                 MarkProcessThreadsForRestoreLocked(pid, tid, creationTime, true);
-
-                BoundThreadRecord rec;
-                if (sessionThreads.TryGetValue(threadKey, out rec))
-                {
-                    rec.BindEpoch++;
-                    rec.NeedsRestore = false;
-                    rec.NextRestoreAttemptUtc = DateTime.MinValue;
-                    rec.AppliedAffinityMask = appliedMask;
-                    rec.AffinityModified = rec.AffinityModified || (prevMask != appliedMask);
-                    rec.AppliedPriority = appliedPrioOut;
-                    if (!boostPriority && prioResetDone)
-                        rec.PriorityModified = false;
-                    else if (prioModifiedThisCall)
-                        rec.PriorityModified = true;
-                }
-                else
-                {
-                    rec = new BoundThreadRecord
-                    {
-                        Key = threadKey,
-                        Pid = pid,
-                        Tid = tid,
-                        CreationTime = creationTime,
-                        OriginalAffinityMask = prevMask,
-                        OriginalPriority = origPrio,
-                        AppliedAffinityMask = appliedMask,
-                        AppliedPriority = appliedPrioOut,
-                        AffinityModified = prevMask != appliedMask,
-                        PriorityModified = prioModifiedThisCall,
-                        NeedsRestore = false,
-                        NextRestoreAttemptUtc = DateTime.MinValue,
-                        BindEpoch = 1
-                    };
-                    sessionThreads[threadKey] = rec;
-                }
-
                 appliedKey = bindKey;
                 appliedPriorityFailed = prioFailed;
                 priorityRetryUntilUtc = prioFailed
@@ -1325,7 +1521,7 @@ internal static class GameThreadAffinity
         try
         {
             string sha256 = VerifiedBuildStore.ComputeFileSha256Cached(exePath);
-            if (cancel.IsCancellationRequested || !IsCurrentGeneration(processKey, generation)) return;
+            if (cancel.IsCancellationRequested || !IsCurrentGeneration(processKey, generation) || !IsTargetProcessAlive(pid, startUtc)) return;
 
             bool ignoreBuiltInNow;
             lock (StateLock)
@@ -1336,7 +1532,7 @@ internal static class GameThreadAffinity
             if (!skipCachedLookup)
             {
                 VerifiedBuildRecord existing = TryLoadBuildRecord(sha256, version, ignoreBuiltInNow);
-                if (existing != null && !IsRecordInvalidated(processKey, generation, BuildRecordKey(existing)))
+                if (existing != null && !IsRecordBypassed(processKey, generation, existing))
                 {
                     SetLiveStatusIfActive(processKey, generation, cancel, "");
                     return;
@@ -1383,10 +1579,12 @@ internal static class GameThreadAffinity
                 long rva;
                 bool unique;
                 bool resolvedOk = TryResolveUniqueThreadStart(pid, etwResult.ThreadId, tidCreation, out moduleName, out rva, out unique);
-                if (cancel.IsCancellationRequested || !IsCurrentGeneration(processKey, generation)) return;
+                if (cancel.IsCancellationRequested || !IsCurrentGeneration(processKey, generation) || !IsTargetProcessAlive(pid, startUtc)) return;
 
                 if (resolvedOk && unique)
                 {
+                    VerifiedBuildRecord supersededStored = TryLoadBuildRecord(sha256, version, true);
+                    VerifiedBuildRecord supersededWithSeed = TryLoadBuildRecord(sha256, version, false);
                     var rec = new VerifiedBuildRecord
                     {
                         Version = version,
@@ -1396,14 +1594,20 @@ internal static class GameThreadAffinity
                         Source = "etw",
                         VerifiedUtc = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
                     };
-                    if (!TrySaveBuildRecordIfCurrent(processKey, generation, cancel, rec)) return;
+                    if (!TrySaveBuildRecordIfCurrent(processKey, generation, pid, startUtc, cancel, rec, null)) return;
 
                     string newKey = BuildRecordKey(rec);
+                    string newRvaKey = BuildRvaKey(rec);
+                    string s1Rva = BuildRvaKey(supersededStored);
+                    string s2Rva = BuildRvaKey(supersededWithSeed);
                     lock (StateLock)
                     {
                         if (IsCurrentGenerationLocked(processKey, generation, cancel))
                         {
                             MarkProcessThreadsForRestoreLocked(pid, etwResult.ThreadId, tidCreation, true);
+                            if (!string.IsNullOrEmpty(s1Rva) && s1Rva != newRvaKey) etwNegatedRvaKeys.Add(s1Rva);
+                            if (!string.IsNullOrEmpty(s2Rva) && s2Rva != newRvaKey) etwNegatedRvaKeys.Add(s2Rva);
+                            etwNegatedRvaKeys.Remove(newRvaKey);
                             invalidatedRecordKeys.Remove(newKey);
                             cachedRvaBlockedUntilUtc = DateTime.MinValue;
                             directEtwTid = 0;
@@ -1436,17 +1640,22 @@ internal static class GameThreadAffinity
                             ScheduleRetry(processKey, generation, cancel, "出帧线程状态变化，正在重新采样定位…");
                         return;
                     }
+                    if (!IsTargetProcessAlive(pid, startUtc)) return;
 
-                    VerifiedBuildRecord staleBehavior = TryLoadBuildRecord(sha256, version, true);
-                    TryRemoveNegatedBehaviorRecordIfCurrent(processKey, generation, cancel, staleBehavior);
+                    VerifiedBuildRecord staleStored = TryLoadBuildRecord(sha256, version, true);
+                    VerifiedBuildRecord staleWithSeed = TryLoadBuildRecord(sha256, version, false);
+                    TryRemoveNegatedBehaviorRecordIfCurrent(processKey, generation, pid, startUtc, cancel, staleStored);
+                    VerifiedBuildRecord staleAfterRemove = TryLoadBuildRecord(sha256, version, false);
+                    if (cancel.IsCancellationRequested || !IsCurrentGeneration(processKey, generation) || !IsTargetProcessAlive(pid, startUtc)) return;
 
                     lock (StateLock)
                     {
                         if (IsCurrentGenerationLocked(processKey, generation, cancel))
                         {
                             MarkProcessThreadsForRestoreLocked(pid, etwResult.ThreadId, tidCreation, true);
-                            if (staleBehavior != null && string.Equals(staleBehavior.Source, "behavior", StringComparison.OrdinalIgnoreCase))
-                                invalidatedRecordKeys.Add(BuildRecordKey(staleBehavior));
+                            AddNegatedRecordLocked(staleStored);
+                            AddNegatedRecordLocked(staleWithSeed);
+                            AddNegatedRecordLocked(staleAfterRemove);
                             directEtwTid = etwResult.ThreadId;
                             directEtwCreationTime = tidCreation;
                             directEtwLastVerifyUtc = DateTime.UtcNow;
@@ -1485,11 +1694,20 @@ internal static class GameThreadAffinity
                     {
                         MarkProcessThreadsForRestoreLocked(pid, 0, 0, true);
                         mismatchMessage = "未绑定：无法解析入口地址（" + ex.Message + "）。";
+                        mismatchEntryTid = 0;
+                        mismatchEntryCreationTime = 0;
                         forceRecalibrateActive = false;
                         liveStatus = "";
                     }
                 }
                 FlushPendingRestores(true);
+                return;
+            }
+
+            string entryRvaKey = BuildRvaKey(sha256, GameResources.Executable, entryRva);
+            if (IsRvaEtwNegated(processKey, generation, entryRvaKey))
+            {
+                ScheduleRetry(processKey, generation, cancel, "已排除旧入口线程，等待 ETW 重新确认出帧线程…");
                 return;
             }
 
@@ -1526,12 +1744,21 @@ internal static class GameThreadAffinity
                 MinWindowHeight,
                 cancel);
 
-            if (cancel.IsCancellationRequested || !IsCurrentGeneration(processKey, generation) ||
-                behavior.Status == BehaviorStatus.Cancelled || behavior.Status == BehaviorStatus.ProcessExited)
+            if (cancel.IsCancellationRequested ||
+                !IsCurrentGeneration(processKey, generation) ||
+                !IsTargetProcessAlive(pid, startUtc) ||
+                behavior.Status == BehaviorStatus.Cancelled ||
+                behavior.Status == BehaviorStatus.ProcessExited)
                 return;
 
             if (behavior.Status == BehaviorStatus.Verified)
             {
+                if (IsRvaEtwNegated(processKey, generation, entryRvaKey))
+                {
+                    ScheduleRetry(processKey, generation, cancel, "已排除旧入口线程，等待 ETW 重新确认出帧线程…");
+                    return;
+                }
+
                 long verifyAddr;
                 long verifyCreation;
                 ThreadStartQueryStatus verifyQs = QueryThreadStartAddress(pid, entryTid, out verifyAddr, out verifyCreation);
@@ -1555,7 +1782,7 @@ internal static class GameThreadAffinity
                     Source = "behavior",
                     VerifiedUtc = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
                 };
-                if (!TrySaveBuildRecordIfCurrent(processKey, generation, cancel, rec)) return;
+                if (!TrySaveBuildRecordIfCurrent(processKey, generation, pid, startUtc, cancel, rec, entryRvaKey)) return;
 
                 string newKey = BuildRecordKey(rec);
                 lock (StateLock)
@@ -1588,6 +1815,8 @@ internal static class GameThreadAffinity
                     {
                         MarkProcessThreadsForRestoreLocked(pid, 0, 0, true);
                         mismatchMessage = "未绑定：" + behavior.Detail + "，游戏线程架构可能已变化（" + verText + "）。";
+                        mismatchEntryTid = entryTid;
+                        mismatchEntryCreationTime = entryCreationTime;
                         forceRecalibrateActive = false;
                         liveStatus = "";
                     }
@@ -1611,6 +1840,15 @@ internal static class GameThreadAffinity
         {
             ScheduleRetry(processKey, generation, cancel, "自动标定异常（" + ex.Message + "），稍后重试…");
         }
+    }
+
+    private static void AddNegatedRecordLocked(VerifiedBuildRecord rec)
+    {
+        if (rec == null) return;
+        string rk = BuildRecordKey(rec);
+        string rvaKey = BuildRvaKey(rec);
+        if (!string.IsNullOrEmpty(rk)) invalidatedRecordKeys.Add(rk);
+        if (!string.IsNullOrEmpty(rvaKey)) etwNegatedRvaKeys.Add(rvaKey);
     }
 
     private static void StartDirectEtwReverify(
@@ -1662,6 +1900,8 @@ internal static class GameThreadAffinity
                 if (!TryQueryThreadIdentity(pid, etw.ThreadId, out newCreation, out newAlive, out newDenied) || !newAlive || newCreation <= 0)
                     return;
                 if (etw.FirstEventFileTimeUtc > 0 && newCreation > etw.FirstEventFileTimeUtc)
+                    return;
+                if (!IsTargetProcessAlive(pid, startUtc))
                     return;
 
                 if (etw.ThreadId != boundTid || newCreation != boundCreationTime)
@@ -1723,7 +1963,7 @@ internal static class GameThreadAffinity
             etwUpgradeAttempted = true;
         }
 
-        string sourceRecordKey = BuildRecordKey(upgradedFromRecord);
+        string sourceRvaKey = BuildRvaKey(upgradedFromRecord);
 
         Task.Run(delegate
         {
@@ -1740,7 +1980,12 @@ internal static class GameThreadAffinity
                 if (token.IsCancellationRequested || !IsCurrentGeneration(processKey, generation) || !IsTargetProcessAlive(pid, startUtc)) return;
 
                 EtwCalibrationResult etw = CapturePresent(pid, EtwDurationMs, token);
-                if (token.IsCancellationRequested || !IsCurrentGeneration(processKey, generation) || etw.Status != EtwStatus.Succeeded || etw.ThreadId == 0) return;
+                if (token.IsCancellationRequested ||
+                    !IsCurrentGeneration(processKey, generation) ||
+                    !IsTargetProcessAlive(pid, startUtc) ||
+                    etw.Status != EtwStatus.Succeeded ||
+                    etw.ThreadId == 0)
+                    return;
 
                 long tidCreation;
                 bool tidAlive;
@@ -1754,7 +1999,7 @@ internal static class GameThreadAffinity
                 long rva;
                 bool unique;
                 bool resolvedOk = TryResolveUniqueThreadStart(pid, etw.ThreadId, tidCreation, out modName, out rva, out unique);
-                if (token.IsCancellationRequested || !IsCurrentGeneration(processKey, generation)) return;
+                if (token.IsCancellationRequested || !IsCurrentGeneration(processKey, generation) || !IsTargetProcessAlive(pid, startUtc)) return;
 
                 if (resolvedOk && unique)
                 {
@@ -1767,16 +2012,18 @@ internal static class GameThreadAffinity
                         Source = "etw",
                         VerifiedUtc = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
                     };
-                    if (TrySaveBuildRecordIfCurrent(processKey, generation, token, rec))
+                    if (TrySaveBuildRecordIfCurrent(processKey, generation, pid, startUtc, token, rec, null))
                     {
                         string newRecordKey = BuildRecordKey(rec);
+                        string newRvaKey = BuildRvaKey(rec);
                         lock (StateLock)
                         {
                             if (IsCurrentGenerationLocked(processKey, generation, token))
                             {
                                 MarkProcessThreadsForRestoreLocked(pid, etw.ThreadId, tidCreation, true);
-                                if (!string.IsNullOrEmpty(sourceRecordKey) && sourceRecordKey != newRecordKey)
-                                    invalidatedRecordKeys.Add(sourceRecordKey);
+                                if (!string.IsNullOrEmpty(sourceRvaKey) && sourceRvaKey != newRvaKey)
+                                    etwNegatedRvaKeys.Add(sourceRvaKey);
+                                etwNegatedRvaKeys.Remove(newRvaKey);
                                 invalidatedRecordKeys.Remove(newRecordKey);
                                 cachedRvaBlockedUntilUtc = DateTime.MinValue;
                                 appliedKey = "";
@@ -1797,16 +2044,25 @@ internal static class GameThreadAffinity
                         !confirmAlive ||
                         confirmCreation != tidCreation)
                         return;
+                    if (!IsTargetProcessAlive(pid, startUtc)) return;
 
-                    TryRemoveNegatedBehaviorRecordIfCurrent(processKey, generation, token, upgradedFromRecord);
+                    VerifiedBuildRecord staleStored = TryLoadBuildRecord(sha256, version, true);
+                    VerifiedBuildRecord staleWithSeed = TryLoadBuildRecord(sha256, version, false);
+                    TryRemoveNegatedBehaviorRecordIfCurrent(processKey, generation, pid, startUtc, token, upgradedFromRecord);
+                    if (staleStored != null && BuildRecordKey(staleStored) != BuildRecordKey(upgradedFromRecord))
+                        TryRemoveNegatedBehaviorRecordIfCurrent(processKey, generation, pid, startUtc, token, staleStored);
+                    VerifiedBuildRecord staleAfterRemove = TryLoadBuildRecord(sha256, version, false);
+                    if (token.IsCancellationRequested || !IsCurrentGeneration(processKey, generation) || !IsTargetProcessAlive(pid, startUtc)) return;
 
                     lock (StateLock)
                     {
                         if (IsCurrentGenerationLocked(processKey, generation, token))
                         {
                             MarkProcessThreadsForRestoreLocked(pid, etw.ThreadId, tidCreation, true);
-                            if (!string.IsNullOrEmpty(sourceRecordKey))
-                                invalidatedRecordKeys.Add(sourceRecordKey);
+                            AddNegatedRecordLocked(upgradedFromRecord);
+                            AddNegatedRecordLocked(staleStored);
+                            AddNegatedRecordLocked(staleWithSeed);
+                            AddNegatedRecordLocked(staleAfterRemove);
                             directEtwTid = etw.ThreadId;
                             directEtwCreationTime = tidCreation;
                             directEtwLastVerifyUtc = DateTime.UtcNow;
@@ -1904,17 +2160,20 @@ internal static class GameThreadAffinity
         catch (Win32Exception) { return false; }
     }
 
-    private static bool IsProcessRunning(int pid)
+    private static bool IsProcessInstanceConfirmedDead(int pid, long expectedStartTicks)
     {
         try
         {
-            return ProcessInspector.Read(pid).Running;
+            ProcessInspector.Info info = ProcessInspector.Read(pid);
+            if (!info.Running) return true;
+            if (expectedStartTicks > 0 && info.StartedUtc.Ticks != expectedStartTicks) return true;
+            return false;
         }
-        catch (ArgumentException) { return false; }
-        catch (InvalidOperationException) { return false; }
+        catch (ArgumentException) { return true; }
+        catch (InvalidOperationException) { return true; }
         catch (Win32Exception ex)
         {
-            return ex.NativeErrorCode == 5;
+            return ex.NativeErrorCode != 5;
         }
     }
 
@@ -2169,36 +2428,50 @@ internal static class GameThreadAffinity
         }
     }
 
-    private static bool TryReadThreadCreationAndAlive(IntPtr threadHandle, int pid, out long creationTime, out bool alive)
+    private static HandleIdentityStatus QueryHandleIdentity(IntPtr threadHandle, int expectedPid, out long creationTime)
     {
         creationTime = 0;
-        alive = false;
-        if (GetProcessIdOfThread(threadHandle) != (uint)pid) return false;
+#if TEST
+        if (SimulateHandleIdentityQueryFailed)
+            return HandleIdentityStatus.QueryFailed;
+#endif
+        uint ownerPid = GetProcessIdOfThread(threadHandle);
+        if (ownerPid == 0)
+        {
+            uint ec;
+            if (GetExitCodeThread(threadHandle, out ec) && ec != StillActive)
+                return HandleIdentityStatus.ConfirmedExitedOrOtherPid;
+            return HandleIdentityStatus.QueryFailed;
+        }
+        if (ownerPid != (uint)expectedPid)
+            return HandleIdentityStatus.ConfirmedExitedOrOtherPid;
+
         uint exitCode;
-        if (!GetExitCodeThread(threadHandle, out exitCode) || exitCode != StillActive) return false;
+        if (!GetExitCodeThread(threadHandle, out exitCode))
+            return HandleIdentityStatus.QueryFailed;
+        if (exitCode != StillActive)
+            return HandleIdentityStatus.ConfirmedExitedOrOtherPid;
+
         FileTime creation, exit, kernel, user;
-        if (!GetThreadTimes(threadHandle, out creation, out exit, out kernel, out user)) return false;
+        if (!GetThreadTimes(threadHandle, out creation, out exit, out kernel, out user))
+        {
+            if (GetExitCodeThread(threadHandle, out exitCode) && exitCode != StillActive)
+                return HandleIdentityStatus.ConfirmedExitedOrOtherPid;
+            return HandleIdentityStatus.QueryFailed;
+        }
         creationTime = ((long)creation.High << 32) | (long)creation.Low;
-        alive = creationTime > 0;
-        return alive;
+        return creationTime > 0 ? HandleIdentityStatus.AliveMatchPid : HandleIdentityStatus.QueryFailed;
     }
 
-    private static bool TryQueryThreadIdentity(int pid, int tid, out long creationTime, out bool alive, out bool accessDenied)
+    private static ThreadIdentityQueryStatus TryQueryThreadIdentityStatus(int pid, int tid, out long creationTime)
     {
         creationTime = 0;
-        alive = false;
-        accessDenied = false;
 #if TEST
         IdentityOpenAttempts++;
         if (SimulateAllOpenThreadDenied)
-        {
-            accessDenied = true;
-            return false;
-        }
+            return ThreadIdentityQueryStatus.AccessDenied;
         if (SimulateExitedTid != 0 && tid == SimulateExitedTid)
-        {
-            return false;
-        }
+            return ThreadIdentityQueryStatus.ConfirmedExitedOrOtherPid;
 #endif
         IntPtr h = OpenThread(ThreadQueryLimitedInformation, false, (uint)tid);
         if (h == IntPtr.Zero)
@@ -2211,18 +2484,38 @@ internal static class GameThreadAffinity
             }
             if (h == IntPtr.Zero)
             {
-                if (err == 5) accessDenied = true;
-                return false;
+                if (err == 87) return ThreadIdentityQueryStatus.ConfirmedExitedOrOtherPid;
+                if (err == 5) return ThreadIdentityQueryStatus.AccessDenied;
+                return ThreadIdentityQueryStatus.QueryFailed;
             }
         }
         try
         {
-            return TryReadThreadCreationAndAlive(h, pid, out creationTime, out alive);
+            HandleIdentityStatus hs = QueryHandleIdentity(h, pid, out creationTime);
+            if (hs == HandleIdentityStatus.AliveMatchPid) return ThreadIdentityQueryStatus.Alive;
+            if (hs == HandleIdentityStatus.ConfirmedExitedOrOtherPid) return ThreadIdentityQueryStatus.ConfirmedExitedOrOtherPid;
+            return ThreadIdentityQueryStatus.QueryFailed;
         }
         finally
         {
             CloseHandle(h);
         }
+    }
+
+    private static bool TryQueryThreadIdentity(int pid, int tid, out long creationTime, out bool alive, out bool accessDenied)
+    {
+        creationTime = 0;
+        alive = false;
+        accessDenied = false;
+        ThreadIdentityQueryStatus st = TryQueryThreadIdentityStatus(pid, tid, out creationTime);
+        if (st == ThreadIdentityQueryStatus.Alive)
+        {
+            alive = true;
+            return true;
+        }
+        if (st == ThreadIdentityQueryStatus.AccessDenied)
+            accessDenied = true;
+        return false;
     }
 
     private static ThreadStartQueryStatus QueryThreadStartAddress(int pid, int tid, out long startAddress, out long creationTime)
@@ -2248,7 +2541,12 @@ internal static class GameThreadAffinity
                 {
                     try
                     {
-                        if (GetProcessIdOfThread(hLim) != (uint)pid)
+                        uint limOwner = GetProcessIdOfThread(hLim);
+#if TEST
+                        if (SimulatePidQueryZeroTid != 0 && tid == SimulatePidQueryZeroTid)
+                            limOwner = 0;
+#endif
+                        if (limOwner != 0 && limOwner != (uint)pid)
                             return ThreadStartQueryStatus.NotTargetAlive;
                         uint limExit;
                         if (GetExitCodeThread(hLim, out limExit) && limExit != StillActive)
@@ -2265,8 +2563,22 @@ internal static class GameThreadAffinity
         }
         try
         {
-            if (GetProcessIdOfThread(h) != (uint)pid)
+            uint ownerPid = GetProcessIdOfThread(h);
+#if TEST
+            if (SimulatePidQueryZeroTid != 0 && tid == SimulatePidQueryZeroTid)
+                ownerPid = 0;
+#endif
+            if (ownerPid == 0)
+            {
+                int pidErr = Marshal.GetLastWin32Error();
+                uint exitCheck;
+                if (GetExitCodeThread(h, out exitCheck) && exitCheck != StillActive)
+                    return ThreadStartQueryStatus.NotTargetAlive;
+                return pidErr == 5 ? ThreadStartQueryStatus.AccessDenied : ThreadStartQueryStatus.UnknownAlive;
+            }
+            if (ownerPid != (uint)pid)
                 return ThreadStartQueryStatus.NotTargetAlive;
+
             uint exitCode;
             if (!GetExitCodeThread(h, out exitCode))
                 return ThreadStartQueryStatus.UnknownAlive;
@@ -2328,7 +2640,7 @@ internal static class GameThreadAffinity
             cpu,
             boostPriority,
             false,
-            ThreadPriorityNormal,
+            ThreadPriorityErrorReturn,
             out prevAffinityMask,
             out origPriority,
             out appliedPrioOut,
@@ -2358,7 +2670,7 @@ internal static class GameThreadAffinity
     {
         prevAffinityMask = 0;
         origPriority = ThreadPriorityErrorReturn;
-        appliedPriorityOut = ThreadPriorityNormal;
+        appliedPriorityOut = ThreadPriorityErrorReturn;
         priorityModifiedThisCall = false;
         priorityResetDone = false;
         priorityFailed = false;
@@ -2407,8 +2719,7 @@ internal static class GameThreadAffinity
         try
         {
             long actualCreation;
-            bool alive;
-            if (!TryReadThreadCreationAndAlive(thread, pid, out actualCreation, out alive) ||
+            if (QueryHandleIdentity(thread, pid, out actualCreation) != HandleIdentityStatus.AliveMatchPid ||
                 actualCreation != expectedCreationTime)
             {
                 return false;
@@ -2420,13 +2731,15 @@ internal static class GameThreadAffinity
                 if (NtQueryInformationThread(thread, 9, out addr, IntPtr.Size, out length) != 0 || addr.ToInt64() != expectedStartAddress)
                     return false;
             }
-            int currentPrio = GetThreadPriority(thread);
+
 #if TEST
+            int currentPrio = SimulateGetPriorityFailed ? ThreadPriorityErrorReturn : GetThreadPriority(thread);
             UIntPtr prev = SimulateTerminatingOnSetAffinity
                 ? UIntPtr.Zero
                 : SetThreadAffinityMask(thread, new UIntPtr(1UL << cpu));
             int affErr = SimulateTerminatingOnSetAffinity ? 5 : Marshal.GetLastWin32Error();
 #else
+            int currentPrio = GetThreadPriority(thread);
             UIntPtr prev = SetThreadAffinityMask(thread, new UIntPtr(1UL << cpu));
             int affErr = Marshal.GetLastWin32Error();
 #endif
@@ -2434,12 +2747,12 @@ internal static class GameThreadAffinity
             {
                 uint postExit;
 #if TEST
-                bool stillAliveAfterAff = !SimulateTerminatingOnSetAffinity &&
-                    GetExitCodeThread(thread, out postExit) && postExit == StillActive;
+                bool confirmedExitedAfterAff = SimulateTerminatingOnSetAffinity ||
+                    (GetExitCodeThread(thread, out postExit) && postExit != StillActive);
 #else
-                bool stillAliveAfterAff = GetExitCodeThread(thread, out postExit) && postExit == StillActive;
+                bool confirmedExitedAfterAff = GetExitCodeThread(thread, out postExit) && postExit != StillActive;
 #endif
-                if (!stillAliveAfterAff)
+                if (confirmedExitedAfterAff)
                     return false;
                 if (affErr == 5)
                 {
@@ -2456,41 +2769,80 @@ internal static class GameThreadAffinity
 
             if (boostPriority)
             {
-                if (!hasExistingPriorityMod &&
-                    currentPrio != ThreadPriorityErrorReturn &&
-                    currentPrio >= ThreadPriorityAboveNormal)
+                if (!hasExistingPriorityMod)
                 {
-                    appliedPriorityOut = currentPrio;
-                    priorityModifiedThisCall = false;
-                    priorityFailed = false;
-                }
-                else
-                {
-#if TEST
-                    bool prioOk = !SimulateSetPriorityFailed && SetThreadPriority(thread, ThreadPriorityAboveNormal);
-#else
-                    bool prioOk = SetThreadPriority(thread, ThreadPriorityAboveNormal);
-#endif
-                    if (prioOk)
+                    if (currentPrio == ThreadPriorityErrorReturn)
                     {
-                        appliedPriorityOut = ThreadPriorityAboveNormal;
-                        priorityModifiedThisCall = currentPrio != ThreadPriorityAboveNormal;
+                        priorityModifiedThisCall = false;
+                        priorityFailed = true;
+                    }
+                    else if (currentPrio >= ThreadPriorityAboveNormal)
+                    {
+                        appliedPriorityOut = currentPrio;
+                        priorityModifiedThisCall = false;
                         priorityFailed = false;
                     }
                     else
                     {
+#if TEST
+                        bool prioOk = !SimulateSetPriorityFailed && SetThreadPriority(thread, ThreadPriorityAboveNormal);
+#else
+                        bool prioOk = SetThreadPriority(thread, ThreadPriorityAboveNormal);
+#endif
+                        if (prioOk)
+                        {
+                            origPriority = currentPrio;
+                            appliedPriorityOut = ThreadPriorityAboveNormal;
+                            priorityModifiedThisCall = true;
+                            priorityFailed = false;
+                        }
+                        else
+                        {
+                            appliedPriorityOut = currentPrio;
+                            priorityModifiedThisCall = false;
+                            priorityFailed = true;
+                        }
+                    }
+                }
+                else
+                {
+                    if (currentPrio == ThreadPriorityAboveNormal)
+                    {
                         appliedPriorityOut = currentPrio;
                         priorityModifiedThisCall = false;
-                        priorityFailed = true;
+                        priorityFailed = false;
+                    }
+                    else
+                    {
+#if TEST
+                        bool prioOk = !SimulateSetPriorityFailed && SetThreadPriority(thread, ThreadPriorityAboveNormal);
+#else
+                        bool prioOk = SetThreadPriority(thread, ThreadPriorityAboveNormal);
+#endif
+                        if (prioOk)
+                        {
+                            appliedPriorityOut = ThreadPriorityAboveNormal;
+                            priorityModifiedThisCall = false;
+                            priorityFailed = false;
+                        }
+                        else
+                        {
+                            appliedPriorityOut = currentPrio;
+                            priorityModifiedThisCall = false;
+                            priorityFailed = true;
+                        }
                     }
                 }
             }
             else if (hasExistingPriorityMod)
             {
-                int targetRestorePrio = restoreTargetPriority != ThreadPriorityErrorReturn
-                    ? restoreTargetPriority
-                    : ThreadPriorityNormal;
-                if (currentPrio == targetRestorePrio)
+                if (restoreTargetPriority == ThreadPriorityErrorReturn)
+                {
+                    appliedPriorityOut = currentPrio;
+                    priorityResetDone = false;
+                    priorityFailed = true;
+                }
+                else if (currentPrio == restoreTargetPriority)
                 {
                     appliedPriorityOut = currentPrio;
                     priorityResetDone = true;
@@ -2499,13 +2851,13 @@ internal static class GameThreadAffinity
                 else
                 {
 #if TEST
-                    bool prioOk = !SimulateSetPriorityFailed && SetThreadPriority(thread, targetRestorePrio);
+                    bool prioOk = !SimulateSetPriorityFailed && SetThreadPriority(thread, restoreTargetPriority);
 #else
-                    bool prioOk = SetThreadPriority(thread, targetRestorePrio);
+                    bool prioOk = SetThreadPriority(thread, restoreTargetPriority);
 #endif
                     if (prioOk)
                     {
-                        appliedPriorityOut = targetRestorePrio;
+                        appliedPriorityOut = restoreTargetPriority;
                         priorityResetDone = true;
                         priorityFailed = false;
                     }
@@ -2527,40 +2879,45 @@ internal static class GameThreadAffinity
 
     private static void FlushPendingRestores(bool forceNow)
     {
-        lock (RestoreLock)
+        lock (ThreadMutationLock)
         {
-            DateTime now = DateTime.UtcNow;
-            var toAttempt = new List<BoundThreadRecord>();
+            FlushPendingRestoresUnlocked(forceNow);
+        }
+    }
+
+    private static void FlushPendingRestoresUnlocked(bool forceNow)
+    {
+        DateTime now = DateTime.UtcNow;
+        var toAttempt = new List<BoundThreadRecord>();
+        lock (StateLock)
+        {
+            foreach (BoundThreadRecord r in sessionThreads.Values)
+            {
+                if (!r.NeedsRestore) continue;
+                if (forceNow || now >= r.NextRestoreAttemptUtc)
+                    toAttempt.Add(r.Clone());
+            }
+        }
+        if (toAttempt.Count == 0) return;
+
+        for (int i = 0; i < toAttempt.Count; i++)
+        {
+            BoundThreadRecord snap = toAttempt[i];
+            bool completed = TryRestoreBoundThread(snap);
             lock (StateLock)
             {
-                foreach (BoundThreadRecord r in sessionThreads.Values)
+                BoundThreadRecord live;
+                if (!sessionThreads.TryGetValue(snap.Key, out live)) continue;
+                if (!live.NeedsRestore || live.BindEpoch != snap.BindEpoch) continue;
+                if (completed)
                 {
-                    if (!r.NeedsRestore) continue;
-                    if (forceNow || now >= r.NextRestoreAttemptUtc)
-                        toAttempt.Add(r.Clone());
+                    sessionThreads.Remove(snap.Key);
                 }
-            }
-            if (toAttempt.Count == 0) return;
-
-            for (int i = 0; i < toAttempt.Count; i++)
-            {
-                BoundThreadRecord snap = toAttempt[i];
-                bool completed = TryRestoreBoundThread(snap);
-                lock (StateLock)
+                else
                 {
-                    BoundThreadRecord live;
-                    if (!sessionThreads.TryGetValue(snap.Key, out live)) continue;
-                    if (!live.NeedsRestore || live.BindEpoch != snap.BindEpoch) continue;
-                    if (completed)
-                    {
-                        sessionThreads.Remove(snap.Key);
-                    }
-                    else
-                    {
-                        live.AffinityModified = snap.AffinityModified;
-                        live.PriorityModified = snap.PriorityModified;
-                        live.NextRestoreAttemptUtc = DateTime.UtcNow.AddMilliseconds(DeniedRetryBackoffMs);
-                    }
+                    live.AffinityModified = snap.AffinityModified;
+                    live.PriorityModified = snap.PriorityModified;
+                    live.NextRestoreAttemptUtc = DateTime.UtcNow.AddMilliseconds(DeniedRetryBackoffMs);
                 }
             }
         }
@@ -2599,28 +2956,26 @@ internal static class GameThreadAffinity
         if (thread == IntPtr.Zero)
         {
             if (err == 87) return true;
-            if (!IsProcessRunning(prev.Pid)) return true;
+            if (IsProcessInstanceConfirmedDead(prev.Pid, prev.ProcessStartTicks)) return true;
             long probeCreation;
-            bool probeAlive;
-            bool probeDenied;
-            if (TryQueryThreadIdentity(prev.Pid, prev.Tid, out probeCreation, out probeAlive, out probeDenied))
-            {
-                if (!probeAlive || probeCreation != prev.CreationTime)
-                    return true;
-            }
+            ThreadIdentityQueryStatus probeStatus = TryQueryThreadIdentityStatus(prev.Pid, prev.Tid, out probeCreation);
+            if (probeStatus == ThreadIdentityQueryStatus.ConfirmedExitedOrOtherPid)
+                return true;
+            if (probeStatus == ThreadIdentityQueryStatus.Alive && probeCreation != prev.CreationTime)
+                return true;
             return false;
         }
 
         try
         {
             long actualCreation;
-            bool alive;
-            if (!TryReadThreadCreationAndAlive(thread, prev.Pid, out actualCreation, out alive) ||
-                !alive ||
-                actualCreation != prev.CreationTime)
-            {
+            HandleIdentityStatus idStatus = QueryHandleIdentity(thread, prev.Pid, out actualCreation);
+            if (idStatus == HandleIdentityStatus.ConfirmedExitedOrOtherPid)
                 return true;
-            }
+            if (idStatus == HandleIdentityStatus.QueryFailed)
+                return false;
+            if (actualCreation != prev.CreationTime)
+                return true;
 
             bool affinityDone = true;
             if (prev.AffinityModified && prev.OriginalAffinityMask != 0 && prev.OriginalAffinityMask != prev.AppliedAffinityMask)
@@ -2635,7 +2990,7 @@ internal static class GameThreadAffinity
                     if (beforeRestore == UIntPtr.Zero)
                     {
                         uint ec;
-                        if (!GetExitCodeThread(thread, out ec) || ec != StillActive) return true;
+                        if (GetExitCodeThread(thread, out ec) && ec != StillActive) return true;
                         affinityDone = false;
                     }
                     else
@@ -2662,7 +3017,7 @@ internal static class GameThreadAffinity
                 if (curPrio == ThreadPriorityErrorReturn)
                 {
                     uint ec;
-                    if (!GetExitCodeThread(thread, out ec) || ec != StillActive) return true;
+                    if (GetExitCodeThread(thread, out ec) && ec != StillActive) return true;
                     priorityDone = false;
                 }
                 else if (curPrio != prev.AppliedPriority)
@@ -2683,12 +3038,12 @@ internal static class GameThreadAffinity
                     else
                     {
                         uint ec;
-                        if (!GetExitCodeThread(thread, out ec) || ec != StillActive) return true;
+                        if (GetExitCodeThread(thread, out ec) && ec != StillActive) return true;
                         priorityDone = false;
                     }
                 }
             }
-            else
+            else if (!prev.PriorityModified)
             {
                 prev.PriorityModified = false;
             }

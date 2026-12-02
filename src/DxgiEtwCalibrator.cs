@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -31,11 +32,18 @@ internal static class DxgiEtwCalibrator
     internal const string SessionName = "LoLResourcePreloader_DxgiCalib";
 
     private static readonly object SessionLock = new object();
+    private static readonly int CurrentProcessId = Process.GetCurrentProcess().Id;
+    private static long sessionSequence;
     private static readonly Guid DxgiProvider = new Guid("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9");
 
 #if TEST
     internal static Action OnSessionLockAcquired = null;
+    internal static Action<string> OnSessionNameBuilt = null;
     internal static ManualResetEventSlim HoldInFinallyBeforeStop = null;
+    internal static ManualResetEventSlim SimulateHungConsumerGate = null;
+    internal static int ConsumerJoinFirstMs = 1500;
+    internal static int ConsumerJoinSecondMs = 1000;
+    internal static int ConsumerCleanupCount = 0;
 #endif
     private static readonly Guid DxgKrnlProvider = new Guid("802EC45A-1E99-4B83-9920-87C98277BA9D");
 
@@ -47,7 +55,7 @@ internal static class DxgiEtwCalibrator
 
     private const uint ErrorSuccess = 0;
     private const uint ErrorAccessDenied = 5;
-    private const uint ErrorAlreadyExists = 183;
+    private const uint ErrorTimeout = 1460;
     private const uint WnodeFlagTracedGuid = 0x00020000;
     private const uint EventTraceRealTimeMode = 0x00000100;
     private const uint EventTraceControlStop = 1;
@@ -55,6 +63,7 @@ internal static class DxgiEtwCalibrator
     private const uint ProcessTraceModeRealTime = 0x00000100;
     private const uint ProcessTraceModeEventRecord = 0x10000000;
     private const ulong InvalidProcessTraceHandle = ulong.MaxValue;
+    private const long InvalidProcessTraceHandleInt64 = -1L;
 
     [StructLayout(LayoutKind.Explicit, Size = 120)]
     private struct EventTraceProperties
@@ -136,6 +145,14 @@ internal static class DxgiEtwCalibrator
     internal static int OffsetOfHeaderProcessId() { return (int)Marshal.OffsetOf(typeof(EventHeader), "ProcessId"); }
     internal static int OffsetOfHeaderProviderId() { return (int)Marshal.OffsetOf(typeof(EventHeader), "ProviderId"); }
     internal static int OffsetOfHeaderEventId() { return (int)Marshal.OffsetOf(typeof(EventHeader), "EventId"); }
+
+    internal static string BuildUniqueSessionName()
+    {
+        long seq = Interlocked.Increment(ref sessionSequence);
+        return SessionName + "_" +
+            CurrentProcessId.ToString(CultureInfo.InvariantCulture) + "_" +
+            seq.ToString(CultureInfo.InvariantCulture);
+    }
 
     internal static EtwCalibrationResult SelectDominantPresentThread(
         IDictionary<int, int> dxgiCounts,
@@ -231,6 +248,21 @@ internal static class DxgiEtwCalibrator
         internal volatile bool StopRequested;
     }
 
+    private sealed class ConsumerContext
+    {
+        internal BufferCallbackDelegate BufferCb;
+        internal EventRecordCallbackDelegate EventCb;
+        internal IntPtr LoggerNamePtr;
+        internal long TraceHandleForClose = InvalidProcessTraceHandleInt64;
+        internal ulong InitialTraceHandle = InvalidProcessTraceHandle;
+        internal Dictionary<int, int> DxgiCounts;
+        internal Dictionary<int, int> DxgkCounts;
+        internal Dictionary<int, long> DxgiFirstUtc;
+        internal Dictionary<int, long> DxgiLastUtc;
+        internal Dictionary<int, long> DxgkFirstUtc;
+        internal Dictionary<int, long> DxgkLastUtc;
+    }
+
     internal static unsafe EtwCalibrationResult CapturePresentThread(int pid, int maxDurationMs, CancellationToken cancel)
     {
         if (cancel.IsCancellationRequested)
@@ -250,6 +282,12 @@ internal static class DxgiEtwCalibrator
 #if TEST
             Action acquiredHook = OnSessionLockAcquired;
             if (acquiredHook != null) acquiredHook();
+#endif
+
+            string activeSessionName = BuildUniqueSessionName();
+#if TEST
+            Action<string> nameHook = OnSessionNameBuilt;
+            if (nameHook != null) nameHook(activeSessionName);
 #endif
 
             int propsSize;
@@ -317,69 +355,155 @@ internal static class DxgiEtwCalibrator
                 }
             };
 
+            ConsumerContext consumerCtx = null;
             Thread processThread = null;
+            bool consumerThreadStarted = false;
+            bool consumerExitedCleanly = true;
+
             try
             {
-                ControlTraceW(0, SessionName, stopProps, EventTraceControlStop);
-
-                uint startStatus = StartTraceW(out sessionHandle, SessionName, startProps);
-                if (startStatus == ErrorAlreadyExists)
+#if TEST
+                ManualResetEventSlim hungGate = SimulateHungConsumerGate;
+                if (hungGate != null)
                 {
-                    ZeroMemory(stopProps, propsSize);
-                    Marshal.WriteInt32(stopProps, 0, propsSize);
-                    ControlTraceW(0, SessionName, stopProps, EventTraceControlStop);
-                    startStatus = StartTraceW(out sessionHandle, SessionName, startProps);
-                }
-                if (startStatus == ErrorAccessDenied)
-                    return new EtwCalibrationResult { Status = EtwStatus.AccessDenied, ErrorCode = (int)startStatus };
-                if (startStatus != ErrorSuccess)
-                    return new EtwCalibrationResult { Status = EtwStatus.Error, ErrorCode = (int)startStatus };
-                sessionStarted = true;
-
-                Guid dxgiGuid = DxgiProvider;
-                uint e1 = EnableTraceEx2(sessionHandle, ref dxgiGuid, EventControlCodeEnableProvider, 5, DxgiKeywordEvents, 0, 0, IntPtr.Zero);
-                Guid dxgkGuid = DxgKrnlProvider;
-                uint e2 = EnableTraceEx2(sessionHandle, ref dxgkGuid, EventControlCodeEnableProvider, 5, DxgKrnlKeywordPresent, 0, 0, IntPtr.Zero);
-
-                if (e1 == ErrorAccessDenied && e2 == ErrorAccessDenied)
-                    return new EtwCalibrationResult { Status = EtwStatus.AccessDenied, ErrorCode = (int)ErrorAccessDenied };
-                if (e1 != ErrorSuccess && e2 != ErrorSuccess)
-                    return new EtwCalibrationResult { Status = EtwStatus.Error, ErrorCode = (int)e1 };
-
-                loggerNamePtr = Marshal.StringToHGlobalUni(SessionName);
-                var logfile = new EventTraceLogfileW
-                {
-                    LoggerName = loggerNamePtr,
-                    ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord,
-                    BufferCallback = Marshal.GetFunctionPointerForDelegate(bufferCb),
-                    EventRecordCallback = Marshal.GetFunctionPointerForDelegate(eventCb),
-                    Context = IntPtr.Zero
-                };
-
-                traceHandle = OpenTraceW(ref logfile);
-                if (traceHandle == InvalidProcessTraceHandle)
-                {
-                    int err = Marshal.GetLastWin32Error();
-                    return new EtwCalibrationResult
+                    loggerNamePtr = Marshal.StringToHGlobalUni(activeSessionName);
+                    consumerCtx = new ConsumerContext
                     {
-                        Status = err == ErrorAccessDenied ? EtwStatus.AccessDenied : EtwStatus.Error,
-                        ErrorCode = err
+                        BufferCb = bufferCb,
+                        EventCb = eventCb,
+                        LoggerNamePtr = loggerNamePtr,
+                        InitialTraceHandle = InvalidProcessTraceHandle,
+                        TraceHandleForClose = InvalidProcessTraceHandleInt64,
+                        DxgiCounts = dxgiCounts,
+                        DxgkCounts = dxgkCounts,
+                        DxgiFirstUtc = dxgiFirstUtc,
+                        DxgiLastUtc = dxgiLastUtc,
+                        DxgkFirstUtc = dxgkFirstUtc,
+                        DxgkLastUtc = dxgkLastUtc
                     };
+                    loggerNamePtr = IntPtr.Zero;
+                    processThread = new Thread(delegate()
+                    {
+                        try
+                        {
+                            hungGate.Wait(5000);
+                        }
+                        finally
+                        {
+                            GC.KeepAlive(consumerCtx.BufferCb);
+                            GC.KeepAlive(consumerCtx.EventCb);
+                            if (consumerCtx.LoggerNamePtr != IntPtr.Zero)
+                            {
+                                Marshal.FreeHGlobal(consumerCtx.LoggerNamePtr);
+                                consumerCtx.LoggerNamePtr = IntPtr.Zero;
+                            }
+                            Interlocked.Increment(ref ConsumerCleanupCount);
+                        }
+                    });
+                    processThread.IsBackground = true;
+                    processThread.Start();
+                    consumerThreadStarted = true;
+                    var simClock = Stopwatch.StartNew();
+                    while (!state.StopRequested && !cancel.IsCancellationRequested && simClock.ElapsedMilliseconds < maxDurationMs)
+                    {
+                        if (!processThread.IsAlive) break;
+                        cancel.WaitHandle.WaitOne(20);
+                    }
                 }
-
-                ulong[] handles = new[] { traceHandle };
-                processThread = new Thread(delegate()
+                else
+#endif
                 {
-                    ProcessTrace(handles, 1, IntPtr.Zero, IntPtr.Zero);
-                });
-                processThread.IsBackground = true;
-                processThread.Start();
+                    uint startStatus = StartTraceW(out sessionHandle, activeSessionName, startProps);
+                    if (startStatus == ErrorAccessDenied)
+                        return new EtwCalibrationResult { Status = EtwStatus.AccessDenied, ErrorCode = (int)startStatus };
+                    if (startStatus != ErrorSuccess)
+                        return new EtwCalibrationResult { Status = EtwStatus.Error, ErrorCode = (int)startStatus };
+                    sessionStarted = true;
 
-                var clock = Stopwatch.StartNew();
-                while (!state.StopRequested && !cancel.IsCancellationRequested && clock.ElapsedMilliseconds < maxDurationMs)
-                {
-                    if (!processThread.IsAlive) break;
-                    cancel.WaitHandle.WaitOne(50);
+                    Guid dxgiGuid = DxgiProvider;
+                    uint e1 = EnableTraceEx2(sessionHandle, ref dxgiGuid, EventControlCodeEnableProvider, 5, DxgiKeywordEvents, 0, 0, IntPtr.Zero);
+                    Guid dxgkGuid = DxgKrnlProvider;
+                    uint e2 = EnableTraceEx2(sessionHandle, ref dxgkGuid, EventControlCodeEnableProvider, 5, DxgKrnlKeywordPresent, 0, 0, IntPtr.Zero);
+
+                    if (e1 == ErrorAccessDenied && e2 == ErrorAccessDenied)
+                        return new EtwCalibrationResult { Status = EtwStatus.AccessDenied, ErrorCode = (int)ErrorAccessDenied };
+                    if (e1 != ErrorSuccess && e2 != ErrorSuccess)
+                        return new EtwCalibrationResult { Status = EtwStatus.Error, ErrorCode = (int)e1 };
+
+                    loggerNamePtr = Marshal.StringToHGlobalUni(activeSessionName);
+                    var logfile = new EventTraceLogfileW
+                    {
+                        LoggerName = loggerNamePtr,
+                        ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord,
+                        BufferCallback = Marshal.GetFunctionPointerForDelegate(bufferCb),
+                        EventRecordCallback = Marshal.GetFunctionPointerForDelegate(eventCb),
+                        Context = IntPtr.Zero
+                    };
+
+                    traceHandle = OpenTraceW(ref logfile);
+                    if (traceHandle == InvalidProcessTraceHandle)
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        return new EtwCalibrationResult
+                        {
+                            Status = err == ErrorAccessDenied ? EtwStatus.AccessDenied : EtwStatus.Error,
+                            ErrorCode = err
+                        };
+                    }
+
+                    // Transfer ownership of traceHandle, loggerNamePtr, and callback delegates
+                    // to the consumer thread so native callbacks remain rooted until ProcessTrace exits.
+                    consumerCtx = new ConsumerContext
+                    {
+                        BufferCb = bufferCb,
+                        EventCb = eventCb,
+                        LoggerNamePtr = loggerNamePtr,
+                        InitialTraceHandle = traceHandle,
+                        TraceHandleForClose = unchecked((long)traceHandle),
+                        DxgiCounts = dxgiCounts,
+                        DxgkCounts = dxgkCounts,
+                        DxgiFirstUtc = dxgiFirstUtc,
+                        DxgiLastUtc = dxgiLastUtc,
+                        DxgkFirstUtc = dxgkFirstUtc,
+                        DxgkLastUtc = dxgkLastUtc
+                    };
+                    loggerNamePtr = IntPtr.Zero;
+                    traceHandle = InvalidProcessTraceHandle;
+
+                    processThread = new Thread(delegate()
+                    {
+                        ulong[] handles = new[] { consumerCtx.InitialTraceHandle };
+                        try
+                        {
+                            ProcessTrace(handles, 1, IntPtr.Zero, IntPtr.Zero);
+                        }
+                        finally
+                        {
+                            long h = Interlocked.Exchange(ref consumerCtx.TraceHandleForClose, InvalidProcessTraceHandleInt64);
+                            if (h != InvalidProcessTraceHandleInt64)
+                                CloseTrace(unchecked((ulong)h));
+                            GC.KeepAlive(consumerCtx.BufferCb);
+                            GC.KeepAlive(consumerCtx.EventCb);
+                            if (consumerCtx.LoggerNamePtr != IntPtr.Zero)
+                            {
+                                Marshal.FreeHGlobal(consumerCtx.LoggerNamePtr);
+                                consumerCtx.LoggerNamePtr = IntPtr.Zero;
+                            }
+#if TEST
+                            Interlocked.Increment(ref ConsumerCleanupCount);
+#endif
+                        }
+                    });
+                    processThread.IsBackground = true;
+                    processThread.Start();
+                    consumerThreadStarted = true;
+
+                    var clock = Stopwatch.StartNew();
+                    while (!state.StopRequested && !cancel.IsCancellationRequested && clock.ElapsedMilliseconds < maxDurationMs)
+                    {
+                        if (!processThread.IsAlive) break;
+                        cancel.WaitHandle.WaitOne(50);
+                    }
                 }
             }
             finally
@@ -395,26 +519,64 @@ internal static class DxgiEtwCalibrator
                     Marshal.WriteInt32(stopProps, 0, propsSize);
                     ControlTraceW(sessionHandle, null, stopProps, EventTraceControlStop);
                 }
-                if (processThread != null && processThread.IsAlive)
+                if (consumerThreadStarted && processThread != null)
                 {
-                    if (!processThread.Join(1500) && traceHandle != InvalidProcessTraceHandle)
+#if TEST
+                    int firstJoinMs = ConsumerJoinFirstMs;
+                    int secondJoinMs = ConsumerJoinSecondMs;
+#else
+                    const int firstJoinMs = 1500;
+                    const int secondJoinMs = 1000;
+#endif
+                    if (processThread.IsAlive && !processThread.Join(firstJoinMs))
+                    {
+                        if (consumerCtx != null)
+                        {
+                            long h = Interlocked.Exchange(ref consumerCtx.TraceHandleForClose, InvalidProcessTraceHandleInt64);
+                            if (h != InvalidProcessTraceHandleInt64)
+                                CloseTrace(unchecked((ulong)h));
+                        }
+                        if (!processThread.Join(secondJoinMs))
+                            consumerExitedCleanly = false;
+                    }
+                }
+                else
+                {
+                    if (consumerCtx != null)
+                    {
+                        long h = Interlocked.Exchange(ref consumerCtx.TraceHandleForClose, InvalidProcessTraceHandleInt64);
+                        if (h != InvalidProcessTraceHandleInt64)
+                            CloseTrace(unchecked((ulong)h));
+                        if (consumerCtx.LoggerNamePtr != IntPtr.Zero)
+                        {
+                            Marshal.FreeHGlobal(consumerCtx.LoggerNamePtr);
+                            consumerCtx.LoggerNamePtr = IntPtr.Zero;
+                        }
+                    }
+                    if (traceHandle != InvalidProcessTraceHandle)
                     {
                         CloseTrace(traceHandle);
                         traceHandle = InvalidProcessTraceHandle;
-                        processThread.Join(1000);
                     }
+                    if (loggerNamePtr != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(loggerNamePtr);
+                        loggerNamePtr = IntPtr.Zero;
+                    }
+                    GC.KeepAlive(bufferCb);
+                    GC.KeepAlive(eventCb);
                 }
-                if (traceHandle != InvalidProcessTraceHandle)
-                {
-                    CloseTrace(traceHandle);
-                    traceHandle = InvalidProcessTraceHandle;
-                }
-                GC.KeepAlive(bufferCb);
-                GC.KeepAlive(eventCb);
-                if (loggerNamePtr != IntPtr.Zero && (processThread == null || !processThread.IsAlive))
-                    Marshal.FreeHGlobal(loggerNamePtr);
                 Marshal.FreeHGlobal(stopProps);
                 Marshal.FreeHGlobal(startProps);
+            }
+
+            if (!consumerExitedCleanly)
+            {
+                return new EtwCalibrationResult
+                {
+                    Status = cancel.IsCancellationRequested ? EtwStatus.Cancelled : EtwStatus.Error,
+                    ErrorCode = (int)ErrorTimeout
+                };
             }
 
             if (cancel.IsCancellationRequested)

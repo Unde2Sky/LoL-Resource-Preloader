@@ -529,19 +529,24 @@ internal sealed class PreloadWindow : Form
     {
         timer.Stop();
         monitoring = false;
+        bool pendingRestore = GameThreadAffinity.HasPendingRestores();
         start.Enabled = running == null && GameResources.IsGameDirectory(directory.Text);
         if (!start.Enabled && running == null)
         {
             SetPreloadStatus("请选择游戏目录。", null);
-            return;
+            if (!pendingRestore) return;
         }
-        if (automatic.Checked || bindThread.Checked)
+        if (automatic.Checked || bindThread.Checked || pendingRestore)
         {
             timer.Start();
             CheckForMatch();
         }
         else if (running == null) SetPreloadStatus("已关闭自动预读，可点击「立即预读」。", null);
-        if (!bindThread.Checked) SetAffinityStatus("绑定已关闭；已应用的设置不会自动恢复。");
+        if (!bindThread.Checked)
+        {
+            pendingRestore = GameThreadAffinity.HasPendingRestores();
+            SetAffinityStatus(pendingRestore ? "绑定已关闭；正在后台重试恢复原线程设置…" : "绑定已关闭。");
+        }
     }
 
     private void CheckForMatch()
@@ -550,7 +555,8 @@ internal sealed class PreloadWindow : Form
         {
             int newProcess = watcher.Observe(!monitoring);
             if (automatic.Checked && newProcess == 0) newProcess = MatchResources.FindCurrentProcess(directory.Text);
-            if (!monitoring && running == null) SetPreloadStatus(automatic.Checked ? "正在监测下一次对局启动。窗口可最小化。" : "自动预读已关闭。", null);
+            if (!monitoring && running == null && automatic.Checked) SetPreloadStatus("正在监测下一次对局启动。窗口可最小化。", null);
+            else if (!monitoring && running == null) SetPreloadStatus("自动预读已关闭。", null);
             monitoring = true;
             if (automatic.Checked && newProcess != 0)
             {
@@ -562,7 +568,23 @@ internal sealed class PreloadWindow : Form
                     else pendingMatch = newProcess;
                 }
             }
-            if (bindThread.Checked) CheckAffinity();
+            if (bindThread.Checked)
+            {
+                CheckAffinity();
+            }
+            else if (GameThreadAffinity.HasPendingRestores())
+            {
+                bool stillPending = GameThreadAffinity.PumpPendingRestores();
+                if (!stillPending)
+                {
+                    SetAffinityStatus("绑定已关闭；已恢复原线程设置。");
+                    if (!automatic.Checked)
+                    {
+                        timer.Stop();
+                        monitoring = false;
+                    }
+                }
+            }
         }
         catch (Win32Exception ex)
         {

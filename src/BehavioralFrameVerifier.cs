@@ -20,6 +20,7 @@ internal sealed class BehaviorVerificationResult
 {
     internal BehaviorStatus Status;
     internal int EntryThreadId;
+    internal long EntryCreationTime;
     internal int WindowThreadId;
     internal int TopCpuThreadId;
     internal string Detail;
@@ -34,6 +35,8 @@ internal static class BehavioralFrameVerifier
 #if TEST
     internal static int SimulateDeniedThreadId = 0;
     internal static int SimulateIncompleteThreadId = 0;
+    internal static int SimulatePidQueryZeroThreadId = 0;
+    internal static int SimulateRound2TopTidReuseFromTid = 0;
     internal static bool SimulatePostLoopEntryExited = false;
 #endif
 
@@ -229,7 +232,24 @@ internal static class BehavioralFrameVerifier
                         }
                         try
                         {
-                            if (GetProcessIdOfThread(handle) != (uint)pid) continue;
+                            uint ownerPid = GetProcessIdOfThread(handle);
+                            int pidErr = ownerPid == 0 ? Marshal.GetLastWin32Error() : 0;
+#if TEST
+                            if (SimulatePidQueryZeroThreadId != 0 && tid == SimulatePidQueryZeroThreadId)
+                            {
+                                ownerPid = 0;
+                                pidErr = 0;
+                            }
+#endif
+                            if (ownerPid == 0)
+                            {
+                                uint ec;
+                                if (GetExitCodeThread(handle, out ec) && ec != StillActive) continue;
+                                if (pidErr == 5) sawAccessDenied = true;
+                                else sawIncomplete = true;
+                                continue;
+                            }
+                            if (ownerPid != (uint)pid) continue;
                             uint exitCode;
                             if (!GetExitCodeThread(handle, out exitCode))
                             {
@@ -351,13 +371,14 @@ internal static class BehavioralFrameVerifier
 
         bool allRoundsAgreeWithEntry = rounds > 0;
         int consistentMismatchTid = 0;
+        long consistentMismatchCreationTime = 0;
         bool allRoundsConsistentMismatch = rounds > 0;
         int lastTopTid = 0;
 
         for (int round = 0; round < rounds; round++)
         {
             if (cancel.WaitHandle.WaitOne(sampleMs))
-                return new BehaviorVerificationResult { Status = BehaviorStatus.Cancelled, EntryThreadId = entryTid };
+                return new BehaviorVerificationResult { Status = BehaviorStatus.Cancelled, EntryThreadId = entryTid, EntryCreationTime = entryCreationTime };
 
             Dictionary<int, ThreadCpuSample> curr;
             long currSnapshotUtc;
@@ -370,6 +391,7 @@ internal static class BehavioralFrameVerifier
                         ? BehaviorStatus.AccessDenied
                         : (currStatus == SnapshotStatus.ProcessExited ? BehaviorStatus.ProcessExited : BehaviorStatus.Inconclusive),
                     EntryThreadId = entryTid,
+                    EntryCreationTime = entryCreationTime,
                     Detail = currStatus == SnapshotStatus.Incomplete ? "部分存活线程未能完成 CPU 采样" : null
                 };
             }
@@ -381,11 +403,27 @@ internal static class BehavioralFrameVerifier
                 {
                     Status = BehaviorStatus.Inconclusive,
                     EntryThreadId = entryTid,
+                    EntryCreationTime = entryCreationTime,
                     Detail = "入口线程实例已变化"
                 };
             }
 
+#if TEST
+            if (round == 1 && SimulateRound2TopTidReuseFromTid != 0)
+            {
+                ThreadCpuSample reusedSample;
+                if (curr.TryGetValue(SimulateRound2TopTidReuseFromTid, out reusedSample))
+                {
+                    reusedSample.CreationTime = currSnapshotUtc + 1000L;
+                    reusedSample.CpuTicks = Math.Max(reusedSample.CpuTicks, 5000000L);
+                    curr[SimulateRound2TopTidReuseFromTid] = reusedSample;
+                    prevSnapshotUtc = currSnapshotUtc;
+                }
+            }
+#endif
+
             int topTid = 0;
+            long topCreationTime = 0;
             double topMs = 0.0;
             double secondMs = 0.0;
             double entryMs = 0.0;
@@ -414,6 +452,7 @@ internal static class BehavioralFrameVerifier
                     secondMs = topMs;
                     topMs = ms;
                     topTid = kv.Key;
+                    topCreationTime = kv.Value.CreationTime;
                 }
                 else if (ms > secondMs)
                 {
@@ -424,12 +463,14 @@ internal static class BehavioralFrameVerifier
             lastTopTid = topTid;
             bool entryDominantThisRound =
                 topTid == entryTid &&
+                topCreationTime == entryCreationTime &&
                 topMs >= minCpuMsPerRound &&
                 (secondMs <= 0.0 || topMs >= secondMs * dominanceRatio);
             if (!entryDominantThisRound) allRoundsAgreeWithEntry = false;
 
             bool mismatchDominantThisRound =
                 topTid != 0 &&
+                topCreationTime > 0 &&
                 topTid != entryTid &&
                 topMs >= Math.Max(minCpuMsPerRound, 150.0) &&
                 topMs >= Math.Max(entryMs, 1.0) * 2.0;
@@ -441,8 +482,9 @@ internal static class BehavioralFrameVerifier
             else if (consistentMismatchTid == 0)
             {
                 consistentMismatchTid = topTid;
+                consistentMismatchCreationTime = topCreationTime;
             }
-            else if (consistentMismatchTid != topTid)
+            else if (consistentMismatchTid != topTid || consistentMismatchCreationTime != topCreationTime)
             {
                 allRoundsConsistentMismatch = false;
             }
@@ -460,6 +502,7 @@ internal static class BehavioralFrameVerifier
             {
                 Status = BehaviorStatus.Inconclusive,
                 EntryThreadId = entryTid,
+                EntryCreationTime = entryCreationTime,
                 WindowThreadId = windowTid,
                 TopCpuThreadId = lastTopTid,
                 Detail = "入口线程实例已变化"
@@ -472,6 +515,7 @@ internal static class BehavioralFrameVerifier
             {
                 Status = BehaviorStatus.Inconclusive,
                 EntryThreadId = entryTid,
+                EntryCreationTime = entryCreationTime,
                 WindowThreadId = windowTid,
                 TopCpuThreadId = lastTopTid,
                 Detail = "入口线程实例已变化"
@@ -484,6 +528,7 @@ internal static class BehavioralFrameVerifier
             {
                 Status = BehaviorStatus.Mismatch,
                 EntryThreadId = entryTid,
+                EntryCreationTime = entryCreationTime,
                 WindowThreadId = windowTid,
                 TopCpuThreadId = lastTopTid,
                 Detail = "窗口线程(" + windowTid + ")与入口线程(" + entryTid + ")不一致"
@@ -496,6 +541,7 @@ internal static class BehavioralFrameVerifier
             {
                 Status = BehaviorStatus.Mismatch,
                 EntryThreadId = entryTid,
+                EntryCreationTime = entryCreationTime,
                 WindowThreadId = windowTid,
                 TopCpuThreadId = consistentMismatchTid,
                 Detail = "持续最高 CPU 线程(" + consistentMismatchTid + ")与入口线程(" + entryTid + ")不一致"
@@ -508,6 +554,7 @@ internal static class BehavioralFrameVerifier
             {
                 Status = BehaviorStatus.Verified,
                 EntryThreadId = entryTid,
+                EntryCreationTime = entryCreationTime,
                 WindowThreadId = windowTid,
                 TopCpuThreadId = lastTopTid,
                 Detail = "入口、主窗口与 CPU 热点线程一致(" + entryTid + ")"
@@ -518,6 +565,7 @@ internal static class BehavioralFrameVerifier
         {
             Status = BehaviorStatus.Inconclusive,
             EntryThreadId = entryTid,
+            EntryCreationTime = entryCreationTime,
             WindowThreadId = windowTid,
             TopCpuThreadId = lastTopTid,
             Detail = "窗口或 CPU 采样特征尚未稳定"
