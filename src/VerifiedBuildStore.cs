@@ -61,10 +61,14 @@ internal sealed class VerifiedBuildStore
     };
 
     private static readonly object HashLock = new object();
+    private static readonly object FileLock = new object();
     private static string cachedHashKey = "";
     private static string cachedHashValue = "";
 
-    private readonly object fileLock = new object();
+#if TEST
+    internal static VerifiedBuildRecord ExtraBuiltInSeedForTest = null;
+#endif
+
     private readonly string path;
 
     internal VerifiedBuildStore(string path)
@@ -128,7 +132,7 @@ internal sealed class VerifiedBuildStore
 
     internal List<VerifiedBuildRecord> Load()
     {
-        lock (fileLock)
+        lock (FileLock)
         {
             return LoadUnlocked();
         }
@@ -137,7 +141,7 @@ internal sealed class VerifiedBuildStore
     internal VerifiedBuildRecord TryGet(string sha256, string version, bool ignoreBuiltInSeeds)
     {
         if (string.IsNullOrEmpty(sha256)) return null;
-        lock (fileLock)
+        lock (FileLock)
         {
             List<VerifiedBuildRecord> stored = LoadUnlocked();
             for (int i = 0; i < stored.Count; i++)
@@ -148,6 +152,16 @@ internal sealed class VerifiedBuildStore
             }
         }
         if (ignoreBuiltInSeeds) return null;
+#if TEST
+        if (ExtraBuiltInSeedForTest != null &&
+            string.Equals(ExtraBuiltInSeedForTest.Sha256, sha256, StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrEmpty(version) || string.Equals(ExtraBuiltInSeedForTest.Version, version, StringComparison.Ordinal)))
+        {
+            VerifiedBuildRecord extra = ExtraBuiltInSeedForTest.Clone();
+            extra.IsBuiltInSeed = true;
+            return extra;
+        }
+#endif
         for (int i = 0; i < BuiltInSeeds.Length; i++)
         {
             VerifiedBuildRecord seed = BuiltInSeeds[i];
@@ -163,7 +177,7 @@ internal sealed class VerifiedBuildStore
         if (record == null || string.IsNullOrEmpty(record.Sha256) || string.IsNullOrEmpty(record.ModuleName) || record.StartRva <= 0)
             throw new ArgumentException("Invalid verified build record.");
 
-        lock (fileLock)
+        lock (FileLock)
         {
             List<VerifiedBuildRecord> list = LoadUnlocked();
             var filtered = new List<VerifiedBuildRecord>();
@@ -193,7 +207,7 @@ internal sealed class VerifiedBuildStore
     internal void RemoveBySha256(string sha256)
     {
         if (string.IsNullOrEmpty(sha256)) return;
-        lock (fileLock)
+        lock (FileLock)
         {
             if (!File.Exists(path)) return;
             List<VerifiedBuildRecord> list = LoadUnlocked();
