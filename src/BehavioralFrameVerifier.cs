@@ -31,6 +31,20 @@ internal static class BehavioralFrameVerifier
     private const uint ThreadQueryLimitedInformation = 0x0800;
     private const uint StillActive = 259;
 
+#if TEST
+    internal static int SimulateDeniedThreadId = 0;
+    internal static int SimulateIncompleteThreadId = 0;
+    internal static bool SimulatePostLoopEntryExited = false;
+#endif
+
+    private enum SnapshotStatus
+    {
+        Complete,
+        ProcessExited,
+        AccessDenied,
+        Incomplete
+    }
+
     private struct ThreadCpuSample
     {
         internal long CpuTicks;
@@ -168,15 +182,15 @@ internal static class BehavioralFrameVerifier
         return 0;
     }
 
-    private static bool SnapshotThreadCpuTicks(int pid, out Dictionary<int, ThreadCpuSample> samplesByTid, out bool accessDenied)
+    private static SnapshotStatus SnapshotThreadCpuTicks(int pid, out Dictionary<int, ThreadCpuSample> samplesByTid, out long snapshotTimeUtc)
     {
         samplesByTid = new Dictionary<int, ThreadCpuSample>();
-        accessDenied = false;
-        int opened = 0;
-        int denied = 0;
+        snapshotTimeUtc = DateTime.UtcNow.ToFileTimeUtc();
+        bool sawAccessDenied = false;
+        bool sawIncomplete = false;
         try
         {
-            if (!ProcessInspector.Read(pid).Running) return false;
+            if (!ProcessInspector.Read(pid).Running) return SnapshotStatus.ProcessExited;
             using (var proc = Process.GetProcessById(pid))
             {
                 foreach (ProcessThread t in proc.Threads)
@@ -184,6 +198,18 @@ internal static class BehavioralFrameVerifier
                     using (t)
                     {
                         int tid = t.Id;
+#if TEST
+                        if (SimulateDeniedThreadId != 0 && tid == SimulateDeniedThreadId)
+                        {
+                            sawAccessDenied = true;
+                            continue;
+                        }
+                        if (SimulateIncompleteThreadId != 0 && tid == SimulateIncompleteThreadId)
+                        {
+                            sawIncomplete = true;
+                            continue;
+                        }
+#endif
                         IntPtr handle = OpenThread(ThreadQueryLimitedInformation, false, (uint)tid);
                         if (handle == IntPtr.Zero)
                         {
@@ -191,10 +217,13 @@ internal static class BehavioralFrameVerifier
                             if (err == 87 || err == 5)
                             {
                                 handle = OpenThread(ThreadQueryInformation, false, (uint)tid);
+                                if (handle == IntPtr.Zero) err = Marshal.GetLastWin32Error();
                             }
                             if (handle == IntPtr.Zero)
                             {
-                                if (Marshal.GetLastWin32Error() == 5) denied++;
+                                if (err == 87) continue;
+                                if (err == 5) sawAccessDenied = true;
+                                else sawIncomplete = true;
                                 continue;
                             }
                         }
@@ -202,21 +231,32 @@ internal static class BehavioralFrameVerifier
                         {
                             if (GetProcessIdOfThread(handle) != (uint)pid) continue;
                             uint exitCode;
-                            if (!GetExitCodeThread(handle, out exitCode) || exitCode != StillActive) continue;
-                            FileTime c, e, k, u;
-                            if (GetThreadTimes(handle, out c, out e, out k, out u))
+                            if (!GetExitCodeThread(handle, out exitCode))
                             {
-                                long creationTime = ((long)c.High << 32) | (long)c.Low;
-                                if (creationTime <= 0) continue;
-                                long kernel = ((long)k.High << 32) | (long)k.Low;
-                                long user = ((long)u.High << 32) | (long)u.Low;
-                                samplesByTid[tid] = new ThreadCpuSample
-                                {
-                                    CpuTicks = kernel + user,
-                                    CreationTime = creationTime
-                                };
-                                opened++;
+                                sawIncomplete = true;
+                                continue;
                             }
+                            if (exitCode != StillActive) continue;
+                            FileTime c, e, k, u;
+                            if (!GetThreadTimes(handle, out c, out e, out k, out u))
+                            {
+                                if (GetExitCodeThread(handle, out exitCode) && exitCode != StillActive) continue;
+                                sawIncomplete = true;
+                                continue;
+                            }
+                            long creationTime = ((long)c.High << 32) | (long)c.Low;
+                            if (creationTime <= 0)
+                            {
+                                sawIncomplete = true;
+                                continue;
+                            }
+                            long kernel = ((long)k.High << 32) | (long)k.Low;
+                            long user = ((long)u.High << 32) | (long)u.Low;
+                            samplesByTid[tid] = new ThreadCpuSample
+                            {
+                                CpuTicks = kernel + user,
+                                CreationTime = creationTime
+                            };
                         }
                         finally
                         {
@@ -226,16 +266,18 @@ internal static class BehavioralFrameVerifier
                 }
             }
         }
-        catch (ArgumentException) { return false; }
-        catch (InvalidOperationException) { return false; }
+        catch (ArgumentException) { return SnapshotStatus.ProcessExited; }
+        catch (InvalidOperationException) { return SnapshotStatus.ProcessExited; }
         catch (Win32Exception ex)
         {
-            if (ex.NativeErrorCode == 5) accessDenied = true;
-            return false;
+            return ex.NativeErrorCode == 5 ? SnapshotStatus.AccessDenied : SnapshotStatus.Incomplete;
         }
 
-        if (opened == 0 && denied > 0) accessDenied = true;
-        return true;
+        if (sawAccessDenied) return SnapshotStatus.AccessDenied;
+        if (sawIncomplete) return SnapshotStatus.Incomplete;
+        if (samplesByTid.Count == 0)
+            return ProcessInspector.Read(pid).Running ? SnapshotStatus.Incomplete : SnapshotStatus.ProcessExited;
+        return SnapshotStatus.Complete;
     }
 
     private static bool IsSameThreadInstanceAlive(int pid, int tid, long expectedCreationTime)
@@ -282,17 +324,19 @@ internal static class BehavioralFrameVerifier
             return new BehaviorVerificationResult { Status = BehaviorStatus.Inconclusive, EntryThreadId = entryTid, Detail = "入口线程实例已变化" };
 
         Dictionary<int, ThreadCpuSample> prev;
-        bool denied;
-        if (!SnapshotThreadCpuTicks(pid, out prev, out denied))
+        long prevSnapshotUtc;
+        SnapshotStatus initStatus = SnapshotThreadCpuTicks(pid, out prev, out prevSnapshotUtc);
+        if (initStatus != SnapshotStatus.Complete)
         {
             return new BehaviorVerificationResult
             {
-                Status = denied ? BehaviorStatus.AccessDenied : BehaviorStatus.ProcessExited,
-                EntryThreadId = entryTid
+                Status = initStatus == SnapshotStatus.AccessDenied
+                    ? BehaviorStatus.AccessDenied
+                    : (initStatus == SnapshotStatus.ProcessExited ? BehaviorStatus.ProcessExited : BehaviorStatus.Inconclusive),
+                EntryThreadId = entryTid,
+                Detail = initStatus == SnapshotStatus.Incomplete ? "部分存活线程未能完成 CPU 采样" : null
             };
         }
-        if (denied)
-            return new BehaviorVerificationResult { Status = BehaviorStatus.AccessDenied, EntryThreadId = entryTid };
 
         ThreadCpuSample prevEntrySample;
         if (!prev.TryGetValue(entryTid, out prevEntrySample) || prevEntrySample.CreationTime != entryCreationTime)
@@ -316,16 +360,19 @@ internal static class BehavioralFrameVerifier
                 return new BehaviorVerificationResult { Status = BehaviorStatus.Cancelled, EntryThreadId = entryTid };
 
             Dictionary<int, ThreadCpuSample> curr;
-            if (!SnapshotThreadCpuTicks(pid, out curr, out denied))
+            long currSnapshotUtc;
+            SnapshotStatus currStatus = SnapshotThreadCpuTicks(pid, out curr, out currSnapshotUtc);
+            if (currStatus != SnapshotStatus.Complete)
             {
                 return new BehaviorVerificationResult
                 {
-                    Status = denied ? BehaviorStatus.AccessDenied : BehaviorStatus.ProcessExited,
-                    EntryThreadId = entryTid
+                    Status = currStatus == SnapshotStatus.AccessDenied
+                        ? BehaviorStatus.AccessDenied
+                        : (currStatus == SnapshotStatus.ProcessExited ? BehaviorStatus.ProcessExited : BehaviorStatus.Inconclusive),
+                    EntryThreadId = entryTid,
+                    Detail = currStatus == SnapshotStatus.Incomplete ? "部分存活线程未能完成 CPU 采样" : null
                 };
             }
-            if (denied)
-                return new BehaviorVerificationResult { Status = BehaviorStatus.AccessDenied, EntryThreadId = entryTid };
 
             ThreadCpuSample currEntrySample;
             if (!curr.TryGetValue(entryTid, out currEntrySample) || currEntrySample.CreationTime != entryCreationTime)
@@ -345,10 +392,20 @@ internal static class BehavioralFrameVerifier
 
             foreach (KeyValuePair<int, ThreadCpuSample> kv in curr)
             {
+                long delta;
                 ThreadCpuSample oldSample;
-                if (!prev.TryGetValue(kv.Key, out oldSample)) continue;
-                if (oldSample.CreationTime != kv.Value.CreationTime) continue;
-                long delta = kv.Value.CpuTicks - oldSample.CpuTicks;
+                if (prev.TryGetValue(kv.Key, out oldSample) && oldSample.CreationTime == kv.Value.CreationTime)
+                {
+                    delta = kv.Value.CpuTicks - oldSample.CpuTicks;
+                }
+                else if (kv.Key != entryTid && kv.Value.CreationTime >= prevSnapshotUtc)
+                {
+                    delta = kv.Value.CpuTicks;
+                }
+                else
+                {
+                    continue;
+                }
                 if (delta < 0) delta = 0;
                 double ms = delta / 10000.0;
                 if (kv.Key == entryTid) entryMs = ms;
@@ -391,9 +448,35 @@ internal static class BehavioralFrameVerifier
             }
 
             prev = curr;
+            prevSnapshotUtc = currSnapshotUtc;
         }
 
         int windowTid = FindMainWindowThread(pid, minWindowWidth, minWindowHeight);
+
+#if TEST
+        if (SimulatePostLoopEntryExited)
+        {
+            return new BehaviorVerificationResult
+            {
+                Status = BehaviorStatus.Inconclusive,
+                EntryThreadId = entryTid,
+                WindowThreadId = windowTid,
+                TopCpuThreadId = lastTopTid,
+                Detail = "入口线程实例已变化"
+            };
+        }
+#endif
+        if (!IsSameThreadInstanceAlive(pid, entryTid, entryCreationTime))
+        {
+            return new BehaviorVerificationResult
+            {
+                Status = BehaviorStatus.Inconclusive,
+                EntryThreadId = entryTid,
+                WindowThreadId = windowTid,
+                TopCpuThreadId = lastTopTid,
+                Detail = "入口线程实例已变化"
+            };
+        }
 
         if (windowTid != 0 && windowTid != entryTid)
         {
@@ -421,17 +504,6 @@ internal static class BehavioralFrameVerifier
 
         if (allRoundsAgreeWithEntry && windowTid == entryTid)
         {
-            if (!IsSameThreadInstanceAlive(pid, entryTid, entryCreationTime))
-            {
-                return new BehaviorVerificationResult
-                {
-                    Status = BehaviorStatus.Inconclusive,
-                    EntryThreadId = entryTid,
-                    WindowThreadId = windowTid,
-                    TopCpuThreadId = lastTopTid,
-                    Detail = "入口线程实例已变化"
-                };
-            }
             return new BehaviorVerificationResult
             {
                 Status = BehaviorStatus.Verified,

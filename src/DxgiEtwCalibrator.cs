@@ -30,7 +30,13 @@ internal static class DxgiEtwCalibrator
 {
     internal const string SessionName = "LoLResourcePreloader_DxgiCalib";
 
+    private static readonly object SessionLock = new object();
     private static readonly Guid DxgiProvider = new Guid("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9");
+
+#if TEST
+    internal static Action OnSessionLockAcquired = null;
+    internal static ManualResetEventSlim HoldInFinallyBeforeStop = null;
+#endif
     private static readonly Guid DxgKrnlProvider = new Guid("802EC45A-1E99-4B83-9920-87C98277BA9D");
 
     private const ulong DxgiKeywordEvents = 0x0000000000000002UL;
@@ -230,180 +236,206 @@ internal static class DxgiEtwCalibrator
         if (cancel.IsCancellationRequested)
             return new EtwCalibrationResult { Status = EtwStatus.Cancelled };
 
-        int propsSize;
-        IntPtr startProps = AllocTracePropertiesBuffer(out propsSize);
-        IntPtr stopProps = Marshal.AllocHGlobal(propsSize);
-        ZeroMemory(stopProps, propsSize);
-        Marshal.WriteInt32(stopProps, 0, propsSize);
-
-        IntPtr loggerNamePtr = IntPtr.Zero;
-        ulong sessionHandle = 0;
-        bool sessionStarted = false;
-        ulong traceHandle = InvalidProcessTraceHandle;
-
-        var dxgiCounts = new Dictionary<int, int>();
-        var dxgkCounts = new Dictionary<int, int>();
-        var dxgiFirstUtc = new Dictionary<int, long>();
-        var dxgiLastUtc = new Dictionary<int, long>();
-        var dxgkFirstUtc = new Dictionary<int, long>();
-        var dxgkLastUtc = new Dictionary<int, long>();
-        int dxgiTotal = 0;
-        int dxgkTotal = 0;
-        var state = new CaptureState();
-
-        BufferCallbackDelegate bufferCb = delegate(IntPtr logfile)
-        {
-            return state.StopRequested ? 0u : 1u;
-        };
-
-        EventRecordCallbackDelegate eventCb = delegate(IntPtr recordPtr)
-        {
-            if (state.StopRequested || recordPtr == IntPtr.Zero) return;
-            EventHeader* header = (EventHeader*)recordPtr;
-            if (header->ProcessId != (uint)pid) return;
-            int tid = unchecked((int)header->ThreadId);
-            if (tid == 0) return;
-
-            long ts = header->TimeStamp > 0 ? header->TimeStamp : DateTime.UtcNow.ToFileTimeUtc();
-
-            if (header->ProviderId == DxgiProvider)
-            {
-                ushort id = header->EventId;
-                if (id == DxgiPresentStartEventId || id == DxgiPresentMpoStartEventId)
-                {
-                    int cur;
-                    dxgiCounts.TryGetValue(tid, out cur);
-                    cur++;
-                    dxgiCounts[tid] = cur;
-                    RecordTimestampRange(dxgiFirstUtc, dxgiLastUtc, tid, ts);
-                    dxgiTotal++;
-                    if (cur >= 120 && (double)cur / dxgiTotal >= 0.80) state.StopRequested = true;
-                }
-            }
-            else if (header->ProviderId == DxgKrnlProvider)
-            {
-                if (header->EventId == DxgKrnlPresentEventId)
-                {
-                    int cur;
-                    dxgkCounts.TryGetValue(tid, out cur);
-                    cur++;
-                    dxgkCounts[tid] = cur;
-                    RecordTimestampRange(dxgkFirstUtc, dxgkLastUtc, tid, ts);
-                    dxgkTotal++;
-                    if (dxgiTotal == 0 && cur >= 120 && (double)cur / dxgkTotal >= 0.80) state.StopRequested = true;
-                }
-            }
-        };
-
-        Thread processThread = null;
+        bool sessionLockTaken = false;
         try
         {
-            ControlTraceW(0, SessionName, stopProps, EventTraceControlStop);
-
-            uint startStatus = StartTraceW(out sessionHandle, SessionName, startProps);
-            if (startStatus == ErrorAlreadyExists)
+            while (!cancel.IsCancellationRequested)
             {
-                ZeroMemory(stopProps, propsSize);
-                Marshal.WriteInt32(stopProps, 0, propsSize);
-                ControlTraceW(0, SessionName, stopProps, EventTraceControlStop);
-                startStatus = StartTraceW(out sessionHandle, SessionName, startProps);
+                Monitor.TryEnter(SessionLock, 50, ref sessionLockTaken);
+                if (sessionLockTaken) break;
             }
-            if (startStatus == ErrorAccessDenied)
-                return new EtwCalibrationResult { Status = EtwStatus.AccessDenied, ErrorCode = (int)startStatus };
-            if (startStatus != ErrorSuccess)
-                return new EtwCalibrationResult { Status = EtwStatus.Error, ErrorCode = (int)startStatus };
-            sessionStarted = true;
+            if (!sessionLockTaken || cancel.IsCancellationRequested)
+                return new EtwCalibrationResult { Status = EtwStatus.Cancelled };
 
-            Guid dxgiGuid = DxgiProvider;
-            uint e1 = EnableTraceEx2(sessionHandle, ref dxgiGuid, EventControlCodeEnableProvider, 5, DxgiKeywordEvents, 0, 0, IntPtr.Zero);
-            Guid dxgkGuid = DxgKrnlProvider;
-            uint e2 = EnableTraceEx2(sessionHandle, ref dxgkGuid, EventControlCodeEnableProvider, 5, DxgKrnlKeywordPresent, 0, 0, IntPtr.Zero);
+#if TEST
+            Action acquiredHook = OnSessionLockAcquired;
+            if (acquiredHook != null) acquiredHook();
+#endif
 
-            if (e1 == ErrorAccessDenied && e2 == ErrorAccessDenied)
-                return new EtwCalibrationResult { Status = EtwStatus.AccessDenied, ErrorCode = (int)ErrorAccessDenied };
-            if (e1 != ErrorSuccess && e2 != ErrorSuccess)
-                return new EtwCalibrationResult { Status = EtwStatus.Error, ErrorCode = (int)e1 };
+            int propsSize;
+            IntPtr startProps = AllocTracePropertiesBuffer(out propsSize);
+            IntPtr stopProps = Marshal.AllocHGlobal(propsSize);
+            ZeroMemory(stopProps, propsSize);
+            Marshal.WriteInt32(stopProps, 0, propsSize);
 
-            loggerNamePtr = Marshal.StringToHGlobalUni(SessionName);
-            var logfile = new EventTraceLogfileW
+            IntPtr loggerNamePtr = IntPtr.Zero;
+            ulong sessionHandle = 0;
+            bool sessionStarted = false;
+            ulong traceHandle = InvalidProcessTraceHandle;
+
+            var dxgiCounts = new Dictionary<int, int>();
+            var dxgkCounts = new Dictionary<int, int>();
+            var dxgiFirstUtc = new Dictionary<int, long>();
+            var dxgiLastUtc = new Dictionary<int, long>();
+            var dxgkFirstUtc = new Dictionary<int, long>();
+            var dxgkLastUtc = new Dictionary<int, long>();
+            int dxgiTotal = 0;
+            int dxgkTotal = 0;
+            var state = new CaptureState();
+
+            BufferCallbackDelegate bufferCb = delegate(IntPtr logfile)
             {
-                LoggerName = loggerNamePtr,
-                ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord,
-                BufferCallback = Marshal.GetFunctionPointerForDelegate(bufferCb),
-                EventRecordCallback = Marshal.GetFunctionPointerForDelegate(eventCb),
-                Context = IntPtr.Zero
+                return state.StopRequested ? 0u : 1u;
             };
 
-            traceHandle = OpenTraceW(ref logfile);
-            if (traceHandle == InvalidProcessTraceHandle)
+            EventRecordCallbackDelegate eventCb = delegate(IntPtr recordPtr)
             {
-                int err = Marshal.GetLastWin32Error();
-                return new EtwCalibrationResult
+                if (state.StopRequested || recordPtr == IntPtr.Zero) return;
+                EventHeader* header = (EventHeader*)recordPtr;
+                if (header->ProcessId != (uint)pid) return;
+                int tid = unchecked((int)header->ThreadId);
+                if (tid == 0) return;
+
+                long ts = header->TimeStamp > 0 ? header->TimeStamp : DateTime.UtcNow.ToFileTimeUtc();
+
+                if (header->ProviderId == DxgiProvider)
                 {
-                    Status = err == ErrorAccessDenied ? EtwStatus.AccessDenied : EtwStatus.Error,
-                    ErrorCode = err
+                    ushort id = header->EventId;
+                    if (id == DxgiPresentStartEventId || id == DxgiPresentMpoStartEventId)
+                    {
+                        int cur;
+                        dxgiCounts.TryGetValue(tid, out cur);
+                        cur++;
+                        dxgiCounts[tid] = cur;
+                        RecordTimestampRange(dxgiFirstUtc, dxgiLastUtc, tid, ts);
+                        dxgiTotal++;
+                        if (cur >= 120 && (double)cur / dxgiTotal >= 0.80) state.StopRequested = true;
+                    }
+                }
+                else if (header->ProviderId == DxgKrnlProvider)
+                {
+                    if (header->EventId == DxgKrnlPresentEventId)
+                    {
+                        int cur;
+                        dxgkCounts.TryGetValue(tid, out cur);
+                        cur++;
+                        dxgkCounts[tid] = cur;
+                        RecordTimestampRange(dxgkFirstUtc, dxgkLastUtc, tid, ts);
+                        dxgkTotal++;
+                        if (dxgiTotal == 0 && cur >= 120 && (double)cur / dxgkTotal >= 0.80) state.StopRequested = true;
+                    }
+                }
+            };
+
+            Thread processThread = null;
+            try
+            {
+                ControlTraceW(0, SessionName, stopProps, EventTraceControlStop);
+
+                uint startStatus = StartTraceW(out sessionHandle, SessionName, startProps);
+                if (startStatus == ErrorAlreadyExists)
+                {
+                    ZeroMemory(stopProps, propsSize);
+                    Marshal.WriteInt32(stopProps, 0, propsSize);
+                    ControlTraceW(0, SessionName, stopProps, EventTraceControlStop);
+                    startStatus = StartTraceW(out sessionHandle, SessionName, startProps);
+                }
+                if (startStatus == ErrorAccessDenied)
+                    return new EtwCalibrationResult { Status = EtwStatus.AccessDenied, ErrorCode = (int)startStatus };
+                if (startStatus != ErrorSuccess)
+                    return new EtwCalibrationResult { Status = EtwStatus.Error, ErrorCode = (int)startStatus };
+                sessionStarted = true;
+
+                Guid dxgiGuid = DxgiProvider;
+                uint e1 = EnableTraceEx2(sessionHandle, ref dxgiGuid, EventControlCodeEnableProvider, 5, DxgiKeywordEvents, 0, 0, IntPtr.Zero);
+                Guid dxgkGuid = DxgKrnlProvider;
+                uint e2 = EnableTraceEx2(sessionHandle, ref dxgkGuid, EventControlCodeEnableProvider, 5, DxgKrnlKeywordPresent, 0, 0, IntPtr.Zero);
+
+                if (e1 == ErrorAccessDenied && e2 == ErrorAccessDenied)
+                    return new EtwCalibrationResult { Status = EtwStatus.AccessDenied, ErrorCode = (int)ErrorAccessDenied };
+                if (e1 != ErrorSuccess && e2 != ErrorSuccess)
+                    return new EtwCalibrationResult { Status = EtwStatus.Error, ErrorCode = (int)e1 };
+
+                loggerNamePtr = Marshal.StringToHGlobalUni(SessionName);
+                var logfile = new EventTraceLogfileW
+                {
+                    LoggerName = loggerNamePtr,
+                    ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord,
+                    BufferCallback = Marshal.GetFunctionPointerForDelegate(bufferCb),
+                    EventRecordCallback = Marshal.GetFunctionPointerForDelegate(eventCb),
+                    Context = IntPtr.Zero
                 };
-            }
 
-            ulong[] handles = new[] { traceHandle };
-            processThread = new Thread(delegate()
-            {
-                ProcessTrace(handles, 1, IntPtr.Zero, IntPtr.Zero);
-            });
-            processThread.IsBackground = true;
-            processThread.Start();
+                traceHandle = OpenTraceW(ref logfile);
+                if (traceHandle == InvalidProcessTraceHandle)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    return new EtwCalibrationResult
+                    {
+                        Status = err == ErrorAccessDenied ? EtwStatus.AccessDenied : EtwStatus.Error,
+                        ErrorCode = err
+                    };
+                }
 
-            var clock = Stopwatch.StartNew();
-            while (!state.StopRequested && !cancel.IsCancellationRequested && clock.ElapsedMilliseconds < maxDurationMs)
-            {
-                if (!processThread.IsAlive) break;
-                cancel.WaitHandle.WaitOne(50);
+                ulong[] handles = new[] { traceHandle };
+                processThread = new Thread(delegate()
+                {
+                    ProcessTrace(handles, 1, IntPtr.Zero, IntPtr.Zero);
+                });
+                processThread.IsBackground = true;
+                processThread.Start();
+
+                var clock = Stopwatch.StartNew();
+                while (!state.StopRequested && !cancel.IsCancellationRequested && clock.ElapsedMilliseconds < maxDurationMs)
+                {
+                    if (!processThread.IsAlive) break;
+                    cancel.WaitHandle.WaitOne(50);
+                }
             }
-        }
-        finally
-        {
-            state.StopRequested = true;
-            if (sessionStarted)
+            finally
             {
-                ZeroMemory(stopProps, propsSize);
-                Marshal.WriteInt32(stopProps, 0, propsSize);
-                ControlTraceW(sessionHandle, null, stopProps, EventTraceControlStop);
-            }
-            if (processThread != null && processThread.IsAlive)
-            {
-                if (!processThread.Join(1500) && traceHandle != InvalidProcessTraceHandle)
+                state.StopRequested = true;
+#if TEST
+                ManualResetEventSlim holdGate = HoldInFinallyBeforeStop;
+                if (holdGate != null) holdGate.Wait(2000);
+#endif
+                if (sessionStarted)
+                {
+                    ZeroMemory(stopProps, propsSize);
+                    Marshal.WriteInt32(stopProps, 0, propsSize);
+                    ControlTraceW(sessionHandle, null, stopProps, EventTraceControlStop);
+                }
+                if (processThread != null && processThread.IsAlive)
+                {
+                    if (!processThread.Join(1500) && traceHandle != InvalidProcessTraceHandle)
+                    {
+                        CloseTrace(traceHandle);
+                        traceHandle = InvalidProcessTraceHandle;
+                        processThread.Join(1000);
+                    }
+                }
+                if (traceHandle != InvalidProcessTraceHandle)
                 {
                     CloseTrace(traceHandle);
                     traceHandle = InvalidProcessTraceHandle;
-                    processThread.Join(1000);
                 }
+                GC.KeepAlive(bufferCb);
+                GC.KeepAlive(eventCb);
+                if (loggerNamePtr != IntPtr.Zero && (processThread == null || !processThread.IsAlive))
+                    Marshal.FreeHGlobal(loggerNamePtr);
+                Marshal.FreeHGlobal(stopProps);
+                Marshal.FreeHGlobal(startProps);
             }
-            if (traceHandle != InvalidProcessTraceHandle)
+
+            if (cancel.IsCancellationRequested)
+                return new EtwCalibrationResult { Status = EtwStatus.Cancelled };
+
+            EtwCalibrationResult result = SelectDominantPresentThread(dxgiCounts, dxgkCounts, 30, 0.70);
+            if (result.ThreadId != 0)
             {
-                CloseTrace(traceHandle);
-                traceHandle = InvalidProcessTraceHandle;
+                Dictionary<int, long> firstMap = string.Equals(result.ProviderUsed, "DxgKrnl", StringComparison.Ordinal) ? dxgkFirstUtc : dxgiFirstUtc;
+                Dictionary<int, long> lastMap = string.Equals(result.ProviderUsed, "DxgKrnl", StringComparison.Ordinal) ? dxgkLastUtc : dxgiLastUtc;
+                long firstTs;
+                long lastTs;
+                if (firstMap.TryGetValue(result.ThreadId, out firstTs)) result.FirstEventFileTimeUtc = firstTs;
+                if (lastMap.TryGetValue(result.ThreadId, out lastTs)) result.LastEventFileTimeUtc = lastTs;
             }
-            GC.KeepAlive(bufferCb);
-            GC.KeepAlive(eventCb);
-            if (loggerNamePtr != IntPtr.Zero) Marshal.FreeHGlobal(loggerNamePtr);
-            Marshal.FreeHGlobal(stopProps);
-            Marshal.FreeHGlobal(startProps);
+            return result;
         }
-
-        if (cancel.IsCancellationRequested)
-            return new EtwCalibrationResult { Status = EtwStatus.Cancelled };
-
-        EtwCalibrationResult result = SelectDominantPresentThread(dxgiCounts, dxgkCounts, 30, 0.70);
-        if (result.ThreadId != 0)
+        finally
         {
-            Dictionary<int, long> firstMap = string.Equals(result.ProviderUsed, "DxgKrnl", StringComparison.Ordinal) ? dxgkFirstUtc : dxgiFirstUtc;
-            Dictionary<int, long> lastMap = string.Equals(result.ProviderUsed, "DxgKrnl", StringComparison.Ordinal) ? dxgkLastUtc : dxgiLastUtc;
-            long firstTs;
-            long lastTs;
-            if (firstMap.TryGetValue(result.ThreadId, out firstTs)) result.FirstEventFileTimeUtc = firstTs;
-            if (lastMap.TryGetValue(result.ThreadId, out lastTs)) result.LastEventFileTimeUtc = lastTs;
+            if (sessionLockTaken) Monitor.Exit(SessionLock);
         }
-        return result;
     }
 
     private static void RecordTimestampRange(IDictionary<int, long> firstMap, IDictionary<int, long> lastMap, int tid, long ts)
