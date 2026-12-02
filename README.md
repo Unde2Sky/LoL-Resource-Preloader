@@ -1,6 +1,6 @@
 # LoL-Resource-Preloader（英雄联盟资源预读 & 出帧线程精准绑核工具）
 
-一款面向《英雄联盟》（League of Legends）的轻量级 Windows 开源性能优化辅助工具（单文件绿色版，约 1.31 MB）。
+一款面向《英雄联盟》（League of Legends）的轻量级 Windows 开源性能优化辅助工具（单文件绿色版，约 1.33 MB）。
 
 基于 **Microsoft WPR（Windows Performance Recorder）** 与 **NVIDIA FrameView** 对完整对局进行底层链路抓包定位后编写，专门用于自动化消除两类常见卡顿源：
 1. **局内同步读盘缺页（`WrPageIn`）**：游戏过程中临时从硬盘读取核心地图包与本局出场英雄资源包，导致渲染主线程阻塞等待物理磁盘 I/O，引发画面瞬卡。
@@ -35,11 +35,11 @@
 
 | 文件名 | 大小 | 运行环境 |
 | :--- | :--- | :--- |
-| `LoL-Preloader.exe` | `1,374,208` Bytes (1.31 MB) | Windows 10 / 11 64 位（自带 .NET Framework 4.x） |
+| `LoL-Preloader.exe` | `1,399,296` Bytes (1.33 MB) | Windows 10 / 11 64 位（自带 .NET Framework 4.x） |
 
 官方 **SHA-256** 校验值：
 ```text
-35E699CF8414550C63BA39FFB0D17672001B59F06A9EA7AE83ADAC3CA9F33A38
+31CCECA370EFB8082D92FA499B2761C9774AA35F0CFBB2F8196A76838D522CAE
 ```
 
 PowerShell 快速验算命令：
@@ -49,7 +49,7 @@ Get-FileHash .\LoL-Preloader.exe -Algorithm SHA256
 
 > **关于 Windows SmartScreen「未知发布者」提示**：个人开源工具未购买商业 EV 代码签名证书，首次运行无签名 `.exe` 时系统弹窗属于正常机制。核对上方 SHA-256 一致后放心放行，或直接拉取仓库双击 `build.bat` 本地自编译。
 
-> **关于「绑定失败 / 拒绝访问」与外服说明**：v1.0.1 已采用最小权限句柄访问并在模块读取受限时自动切换免读内存的 DXGI ETW 实时定位；若运行于搭载 Riot Vanguard 的外服（台/韩/美/欧/日服等），因 Vanguard 内核会彻底拦截线程亲和性修改，右侧绑核不可用，可单独使用左侧资源预读功能。
+> **关于「绑定失败 / 拒绝访问」与外服说明**：v1.0.1+ 已采用最小权限句柄访问并在模块读取受限时自动切换免读内存的 DXGI ETW 实时定位；若运行于搭载 Riot Vanguard 的外服（台/韩/美/欧/日服等），因 Vanguard 内核会彻底拦截线程亲和性修改，右侧绑核不可用，可单独使用左侧资源预读功能。
 
 ---
 

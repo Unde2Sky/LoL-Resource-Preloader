@@ -9,7 +9,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("LoL 资源预读")]
 [assembly: AssemblyDescription("检测英雄联盟对局并预读所选资源包")]
-[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
 
 internal static class PreloadProgram
 {
